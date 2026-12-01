@@ -16,6 +16,8 @@ static_assert(offsetof(SurfaceInput, AlbedoR) == 32);
 class CudaDepthPositionReader
 {
 public:
+    enum class DepthEncoding { Projected, LinearView };
+
     CudaDepthPositionReader() = default;
     ~CudaDepthPositionReader();
     CudaDepthPositionReader(const CudaDepthPositionReader &) = delete;
@@ -23,12 +25,14 @@ public:
 
     void Initialize(ID3D12Device *device, ID3D12Resource *depth,
         ID3D12Resource *normal = nullptr, ID3D12Resource *albedo = nullptr,
-        bool enableReadback = true);
-    // Matrix: 16 row-major floats from inverse(View * Projection), no transpose.
+        bool enableReadback = true, ID3D12Resource *objectKey = nullptr,
+        DepthEncoding encoding = DepthEncoding::Projected);
+    // Matrix: inverse ViewProjection for projected depth or the scaled camera basis for linear depth.
+    // Both matrices are 16 row-major floats.
     // Finish the previous readback before reusing this module's pinned buffers.
-    void EnqueueRead(ID3D12CommandQueue *queue, UINT64 value, const float *inverseViewProjection);
+    void EnqueueRead(ID3D12CommandQueue *queue, UINT64 value, const float *matrix);
     // Production path: compute on GPU without allocating/copying diagnostic images.
-    void EnqueueCompute(ID3D12CommandQueue *queue, UINT64 value, const float *inverseViewProjection, const CudaTimingEvents *timing = nullptr);
+    void EnqueueCompute(ID3D12CommandQueue *queue, UINT64 value, const float *matrix, const CudaTimingEvents *timing = nullptr);
     void WaitForReadback();
     const float *GetDepthPixels() const { return mHostDepth; }
     const WorldPosition *GetPositions() const { return mHostPositions; }
@@ -57,11 +61,13 @@ private:
     WorldPosition *mHostPositions = nullptr;
     UINT mWidth = 0, mHeight = 0;
     UINT64 mLastValue = 0;
-    Microsoft::WRL::ComPtr<ID3D12Resource> mSurfaceTextures[2]; // normal, albedo
-    CUexternalMemory mSurfaceMemory[2] = {};
-    CUmipmappedArray mSurfaceMipmaps[2] = {};
-    CUarray mSurfaceArrays[2] = {};
-    CUdeviceptr mSurfaceSource[2] = {}; // half4 normal, uchar4 albedo
+    static constexpr size_t SurfaceTextureSlots = 3;
+    size_t mSurfaceTextureCount = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> mSurfaceTextures[SurfaceTextureSlots];
+    CUexternalMemory mSurfaceMemory[SurfaceTextureSlots] = {};
+    CUmipmappedArray mSurfaceMipmaps[SurfaceTextureSlots] = {};
+    CUarray mSurfaceArrays[SurfaceTextureSlots] = {};
+    CUdeviceptr mSurfaceSource[SurfaceTextureSlots] = {}; // half4 normal, uchar4 albedo, uint object key
     CUfunction mSurfaceKernel = nullptr;
     CUdeviceptr mDeviceSurface = 0;
     std::uint8_t *mHostAlbedo = nullptr;

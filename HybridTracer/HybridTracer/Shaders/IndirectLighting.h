@@ -7,10 +7,12 @@ struct IndirectLighting { float R,G,B; unsigned int Valid; };
 constexpr unsigned int MaxIndirectSamples = 4096;
 constexpr unsigned int DefaultIndirectBounces = 1;
 constexpr unsigned int MaxIndirectBounces = 8;
-// Lighting uses one plane for indirect-only or three planes when additional lights are active.
-constexpr unsigned int AdditionalLightingPlanes = 3;
-constexpr unsigned int AdditionalDirectPlane = 1;
-constexpr unsigned int AdditionalUnshadowedPlane = 2;
+// Plane 0 is indirect. A directional-only frame uses its separate shadow mask
+// with plane 1. Mixed lighting also stores shadowed direct radiance in plane 2.
+constexpr unsigned int DirectionalLightingPlanes = 2;
+constexpr unsigned int MixedLightingPlanes = 3;
+constexpr unsigned int UnshadowedDirectPlane = 1;
+constexpr unsigned int ShadowedDirectPlane = 2;
 struct IndirectSettings
 {
     float CameraX,CameraY,CameraZ;

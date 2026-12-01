@@ -209,7 +209,7 @@ namespace
         scene.Initialize(device);
         RasterGBufferPass raster;
         raster.Initialize(device, DXGI_FORMAT_R8G8B8A8_UNORM, options.Width, options.Height,
-            DX12Context::FrameCount, true, options.DepthPosition, options.SurfaceInputs);
+            DX12Context::FrameCount, scene.GetObjects().size(), true, options.DepthPosition, options.SurfaceInputs);
         DebugViewPass debugView;
         debugView.Initialize(device, DXGI_FORMAT_R8G8B8A8_UNORM, raster.GetAlbedoBuffer(),
             raster.GetNormalBuffer(), raster.GetRasterDepthBuffer());

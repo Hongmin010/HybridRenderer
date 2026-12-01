@@ -27,11 +27,11 @@ public:
     // Input stays alive until this stream completes. Finish prior launch before reuse.
     void Launch(CUdeviceptr surfaces, const ShadowSettings &settings);
     void SetTimingEvents(const CudaTimingEvents *timing) { mTiming=timing; }
-    // Primary shadow and direct/indirect diffuse transport in one launch.
+    // Primary shadow and direct/indirect light transport in one launch.
     void LaunchIndirect(CUdeviceptr surfaces, const ShadowSettings &settings, const IndirectSettings &indirect);
     CUdeviceptr GetDeviceIndirect() const { return mIndirect; }
     CUdeviceptr GetDeviceIndirectDebug() const { return mIndirectDebug; }
-    unsigned int GetLightingPlaneCount() const { return mAdditionalLightCount ? AdditionalLightingPlanes : 1; }
+    unsigned int GetLightingPlaneCount() const { return mAdditionalLightCount ? MixedLightingPlanes : DirectionalLightingPlanes; }
     size_t GetIndirectBytes() const
     { return static_cast<size_t>(mWidth)*mHeight*GetLightingPlaneCount()*sizeof(IndirectLighting); }
     // GPU SurfaceRay[] -> caller-owned GPU SurfaceHit[], Width*Height records each.
@@ -50,6 +50,7 @@ private:
     OptixPipeline mPipeline = nullptr;
     OptixShaderBindingTable mSbt = {};
     CUdeviceptr mParams = 0, mOutput = 0;
+    CUdeviceptr mMaterials = 0;
     CUdeviceptr mIndirect = 0, mIndirectHits = 0, mIndirectDebug = 0;
     OptixTraceLaunchParams *mHostParams = nullptr;
     size_t mOutputBytes = 0;

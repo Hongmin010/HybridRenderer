@@ -22,9 +22,11 @@ public:
         UINT width,
         UINT height,
         UINT frameCount,
+        std::size_t objectCount,
         bool shareNormalWithCuda = false,
         bool shareDepthWithCuda = false,
-        bool shareAlbedoWithCuda = false);
+        bool shareAlbedoWithCuda = false,
+        bool shareLinearDepthWithCuda = false);
 
     void Render(
         ID3D12GraphicsCommandList *commandList,
@@ -48,6 +50,9 @@ public:
         return mRasterDepthBuffer.Get();
     }
 
+    ID3D12Resource *GetObjectKeyBuffer() const { return mObjectKeyBuffer.Get(); }
+    ID3D12Resource *GetLinearDepthBuffer() const { return mLinearDepthBuffer.Get(); }
+
 private:
     struct ConstantBuffer
     {
@@ -58,9 +63,7 @@ private:
     };
 
 private:
-    static constexpr UINT MaxObjects = 64;
-
-    static constexpr UINT GBufferTargetCount = 3;
+    static constexpr UINT BaseGBufferTargetCount = 4;
 
     static constexpr DXGI_FORMAT AlbedoFormat =
         DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -127,6 +130,10 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12Resource>
         mRasterDepthBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> mObjectKeyBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> mLinearDepthBuffer;
+    bool mShareLinearDepthWithCuda = false;
+    UINT GetGBufferTargetCount() const { return BaseGBufferTargetCount + (mShareLinearDepthWithCuda ? 1u : 0u); }
 
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>
         mGBufferRtvHeap;
@@ -151,4 +158,5 @@ private:
         mPassConstants;
 
     UINT mObjectConstantStride = 0;
+    std::size_t mObjectCapacity = 0;
 };

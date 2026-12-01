@@ -1,6 +1,7 @@
 #include "Mesh.h"
 
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace
@@ -18,8 +19,11 @@ namespace
 void Mesh::Initialize(
     ID3D12Device *device,
     const std::vector<Vertex> &vertices,
-    const std::vector<std::uint16_t> &indices)
+    const std::vector<MeshIndex> &indices)
 {
+    constexpr auto maxViewBytes = (std::numeric_limits<UINT>::max)();
+    if (vertices.size() > maxViewBytes/sizeof(Vertex) || indices.size() > maxViewBytes/sizeof(MeshIndex))
+        throw std::runtime_error("Mesh exceeds the D3D12 buffer view size limit.");
     mVertices = vertices;
     mIndices = indices;
 
@@ -31,7 +35,7 @@ void Mesh::Initialize(
     const UINT indexBufferSize =
         static_cast<UINT>(
             indices.size() *
-            sizeof(std::uint16_t));
+            sizeof(MeshIndex));
 
     mIndexCount =
         static_cast<UINT>(
@@ -160,5 +164,5 @@ void Mesh::Initialize(
         indexBufferSize;
 
     mIndexBufferView.Format =
-        DXGI_FORMAT_R16_UINT;
+        DXGI_FORMAT_R32_UINT;
 }

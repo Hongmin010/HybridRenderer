@@ -82,10 +82,10 @@ namespace
             GetModuleFileNameW(nullptr,executable,MAX_PATH);
             const auto folder = std::filesystem::path(executable).parent_path()/L"Shaders";
             const auto source = ReadText(folder/L"DiffuseBSDFProbe.cu");
-            const std::array<std::string,3> headerSources = {ReadText(folder/L"DiffuseBSDFTypes.h"),
-                ReadText(folder/L"DiffuseBSDF.cuh"),ReadText(folder/L"DiffuseBSDFProbeData.h")};
+            const std::array<std::string,3> headerSources = {ReadText(folder/L"BSDFTypes.h"),
+                ReadText(folder/L"BSDF.cuh"),ReadText(folder/L"DiffuseBSDFProbeData.h")};
             const char *headers[] = {headerSources[0].c_str(),headerSources[1].c_str(),headerSources[2].c_str()};
-            const char *names[] = {"DiffuseBSDFTypes.h","DiffuseBSDF.cuh","DiffuseBSDFProbeData.h"};
+            const char *names[] = {"BSDFTypes.h","BSDF.cuh","DiffuseBSDFProbeData.h"};
             struct Program { nvrtcProgram Handle = nullptr; ~Program() { if (Handle) nvrtcDestroyProgram(&Handle); } } program;
             CheckNvrtc(nvrtcCreateProgram(&program.Handle,source.c_str(),"DiffuseBSDFProbe.cu",3,headers,names),"nvrtcCreateProgram(diffuse)");
             int major = 0, minor = 0;
@@ -154,7 +154,8 @@ namespace
         std::mt19937 generator(seed);
         const auto uniform = [&]() { return static_cast<float>(generator() >> 8)*(1.0f/16777216.0f); };
         std::vector<DiffuseProbeInput> input(SampleCount);
-        for (auto &query : input) query = {normal,uniform(),outgoing,uniform(),fixture.Albedo,0,fixture.Environment,0};
+        for (auto &query : input)
+            query = {normal,uniform(),outgoing,uniform(),fixture.Albedo,Model::Diffuse,fixture.Environment,0};
         float milliseconds = 0;
         const auto output = probe.Run<DiffuseProbeInput,DiffuseProbeOutput>(input,false,milliseconds);
         const auto rho = Components(fixture.Albedo), environment = Components(fixture.Environment);
@@ -170,11 +171,13 @@ namespace
             const auto &sample = value.Sample;
             const Point direction = From(sample.Direction);
             const double cosine = Dot(n,direction);
-            if (!(sample.Valid == 1 && std::isfinite(cosine) && cosine > 0 && std::abs(Dot(direction,direction)-1) < 0.000003))
+            if (!(sample.Measure == SampleMeasure::SolidAngle && std::isfinite(cosine) &&
+                cosine > 0 && std::abs(Dot(direction,direction)-1) < 0.000003))
             {
                 std::ostringstream message;
                 message << std::setprecision(10) << fixture.Name << " sample " << i << ": invalid hemisphere/unit sample; valid="
-                    << sample.Valid << ", direction=(" << direction.X << ',' << direction.Y << ',' << direction.Z << "), length2="
+                    << static_cast<unsigned int>(sample.Measure) << ", direction=(" << direction.X << ',' << direction.Y << ','
+                    << direction.Z << "), length2="
                     << Dot(direction,direction) << ", cosine=" << cosine << ", U=(" << input[i].U1 << ',' << input[i].U2 << ").";
                 throw std::runtime_error(message.str());
             }
@@ -251,7 +254,8 @@ namespace
 
     void ValidateEdgesAndEval(Probe &probe)
     {
-        const DiffuseProbeInput baseline = {{0,0,1},0.3f,{0,0,1},0.7f,{0.8f,0.8f,0.8f},0,{5,5,5},0};
+        const DiffuseProbeInput baseline = {{0,0,1},0.3f,{0,0,1},0.7f,{0.8f,0.8f,0.8f},Model::Diffuse,{5,5,5},0};
+        constexpr auto unknownModel = static_cast<Model>(std::numeric_limits<unsigned int>::max());
         std::vector<DiffuseProbeInput> inputs;
         std::vector<bool> valid;
         const auto add = [&](DiffuseProbeInput query, bool expected) { inputs.push_back(query); valid.push_back(expected); };
@@ -260,6 +264,7 @@ namespace
             { auto q = baseline; q.U1 = u1; q.U2 = u2; add(q,true); }
         auto q = baseline; q.Albedo = {0,0,0}; add(q,true);
         q = baseline; q.Albedo = {1,1,1}; add(q,true);
+        q = baseline; q.Kind = unknownModel; add(q,false);
         for (const float bad : {-0.1f,1.0f,std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()})
         { q = baseline; q.U1 = bad; add(q,false); q = baseline; q.U2 = bad; add(q,false); }
         for (const Vector3 bad : {Vector3{0,0,0},Vector3{0,0,2},Vector3{0,0,std::numeric_limits<float>::quiet_NaN()}})
@@ -280,7 +285,8 @@ namespace
             else
             {
                 const auto &r = results[i];
-                Require(r.Sample.Valid == 1 && r.Sample.Pdf > 0 && std::isfinite(r.Sample.Pdf),"Valid endpoint/black/white sample rejected.");
+                Require(r.Sample.Measure == SampleMeasure::SolidAngle && r.Sample.Pdf > 0 && std::isfinite(r.Sample.Pdf),
+                    "Valid diffuse sample must return a finite solid-angle density.");
                 Require(std::abs(Dot(From(r.Sample.Direction),From(r.Sample.Direction))-1) < 0.000003,"Endpoint direction not unit.");
                 const auto weight = Components(r.ExplicitWeight), rho = Components(inputs[i].Albedo);
                 for (size_t c = 0; c < 3; ++c) Require(std::abs(weight[c]-rho[c]) < 0.000002,"Endpoint explicit weight mismatch.");
@@ -289,12 +295,15 @@ namespace
         std::vector<DiffuseEvalInput> evalInputs;
         const std::array<Vector3,4> directions = {Vector3{0,0,1},Vector3{0.6f,0,0.8f},Vector3{1,0,0},Vector3{0,0,-1}};
         for (const auto incoming : directions) for (const auto outgoing : directions)
-            evalInputs.push_back({{0,0,1},0,incoming,0,outgoing,0,{0.2f,0.5f,1},0});
+            evalInputs.push_back({{0,0,1},0,incoming,0,outgoing,0,{0.2f,0.5f,1},Model::Diffuse});
+        auto unknown = evalInputs.front();
+        unknown.Kind = unknownModel;
+        evalInputs.push_back(unknown);
         const auto evaluations = probe.Run<DiffuseEvalInput,DiffuseEvalOutput>(evalInputs,true,milliseconds);
         for (size_t i = 0; i < evaluations.size(); ++i)
         {
             const auto &input = evalInputs[i];
-            const bool front = input.Incoming.Z > 0 && input.Outgoing.Z > 0;
+            const bool front = input.Kind == Model::Diffuse && input.Incoming.Z > 0 && input.Outgoing.Z > 0;
             const double expectedPdf = front ? input.Incoming.Z/Pi : 0;
             const auto rho = Components(input.Albedo), actual = Components(evaluations[i].BRDF);
             Require(std::abs(evaluations[i].Pdf-expectedPdf) < 0.0000001,"Arbitrary-direction PDF evaluated at wrong direction/hemisphere.");
@@ -303,6 +312,82 @@ namespace
         }
         std::cout << "PASS: " << inputs.size() << " endpoint/invalid/black/white cases and " << evaluations.size()
             << " independent incoming/outgoing Eval/PDF queries.\n";
+    }
+    void ValidateBeckmann(Probe &probe)
+    {
+        const ConductorParameters brass = {{2.8656f,2.11918f,1.94008f},{3.03233f,2.05611f,1.61629f},0.25f};
+        const Vector3 up = {0,0,1}, white = {1,1,1};
+        constexpr auto model = Model::RoughConductor;
+        // Mitsuba 3.6.0 roughconductor with the Bidir Room lamp parameters.
+        // Divide Mitsuba's eval by the incident cosine and use sample_visible=false for the PDF.
+        const std::vector<DiffuseEvalInput> queries = {
+            {up,0,up,0,up,0,white,model,brass},
+            {up,0,{-0.6f,0,0.8f},0,{0.6f,0,0.8f},0,white,model,brass},
+            {up,0,{-0.36f,0.48f,0.8f},0,{0.6f,0,0.8f},0,white,model,brass},
+            {up,0,{-std::sqrt(0.91f),0,0.3f},0,{std::sqrt(0.96f),0,0.2f},0,white,model,brass}};
+        const DiffuseEvalOutput expected[] = {
+            {{0.66861415f,0.49993625f,0.39545533f},1.27323949f},
+            {{1.04024434f,0.78290290f,0.62396306f},1.59154940f},
+            {{0.21319062f,0.16000922f,0.12712581f},0.29267806f},
+            {{9.88435268f,9.22981167f,8.69720459f},4.89268303f}};
+        float milliseconds = 0;
+        const auto evaluated = probe.Run<DiffuseEvalInput,DiffuseEvalOutput>(queries,true,milliseconds);
+        for (size_t i = 0; i < evaluated.size(); ++i)
+        {
+            const auto actual = Components(evaluated[i].BRDF), reference = Components(expected[i].BRDF);
+            for (size_t c = 0; c < 3; ++c)
+                Require(std::abs(actual[c]-reference[c]) < 0.008*reference[c],"Beckmann Eval differs from Mitsuba.");
+            Require(std::abs(evaluated[i].Pdf-expected[i].Pdf) < 0.0001*expected[i].Pdf,"Beckmann PDF differs from Mitsuba.");
+        }
+
+        auto rougher = brass; rougher.Alpha = 0.55f;
+        const auto outgoing = To(Normalize({0.92,0,0.39}));
+        std::mt19937 rng(60331);
+        const auto uniform = [&] { return static_cast<float>(rng() >> 8)*(1.0f/16777216.0f); };
+        std::vector<DiffuseProbeInput> samples(32768);
+        for (auto &input : samples)
+            input = {up,uniform(),outgoing,uniform(),white,model,white,0,rougher};
+        const auto draws = probe.Run<DiffuseProbeInput,DiffuseProbeOutput>(samples,false,milliseconds);
+        size_t accepted = 0;
+        for (const auto &draw : draws)
+        {
+            if (draw.Sample.Measure == SampleMeasure::Invalid) continue;
+            ++accepted;
+            const auto direction = From(draw.Sample.Direction);
+            Require(draw.Sample.Measure == SampleMeasure::SolidAngle && direction.Z > 0 &&
+                std::abs(Dot(direction,direction)-1) < 0.000003 && draw.BacksidePdf == 0 && draw.BacksideBRDFMax == 0,
+                "Beckmann sample or evaluation crossed the reflection hemisphere.");
+            Require(draw.Sample.Pdf > 0 && std::abs(draw.Sample.Pdf-draw.EvaluatedPdf) < 0.0001*draw.Sample.Pdf,
+                "Beckmann Sample and Pdf disagree.");
+            const auto weight = Components(draw.Sample.Weight), explicitWeight = Components(draw.ExplicitWeight);
+            for (size_t c = 0; c < 3; ++c)
+                Require(std::isfinite(weight[c]) && weight[c] >= 0 &&
+                    std::abs(weight[c]-explicitWeight[c]) < 0.0001*std::max(1.0,weight[c]),
+                    "Beckmann sample weight must equal Eval*cos/Pdf.");
+        }
+        // Integrate on a uniform (azimuth, cos theta) grid, independent of the slope sampler.
+        constexpr int zenithSteps = 160, azimuthSteps = 320;
+        const auto wo = From(outgoing);
+        const double alpha2 = double(rougher.Alpha)*rougher.Alpha;
+        double integral = 0;
+        for (int y = 0; y < zenithSteps; ++y)
+        {
+            const double z = (y+0.5)/zenithSteps, r = std::sqrt(1-z*z);
+            for (int x = 0; x < azimuthSteps; ++x)
+            {
+                const double phi = (x+0.5)*2*Pi/azimuthSteps;
+                const Point wi{r*std::cos(phi),r*std::sin(phi),z};
+                const auto half = Normalize(wi+wo);
+                const double cos2 = half.Z*half.Z, slope2 = (1-cos2)/cos2;
+                integral += std::exp(-slope2/alpha2)/(4*Pi*alpha2*cos2*half.Z*Dot(half,wo));
+            }
+        }
+        integral *= 2*Pi/(zenithSteps*azimuthSteps);
+        const double fraction = double(accepted)/samples.size();
+        Require(fraction > 0 && fraction < 1 && std::abs(fraction-integral) < 0.01,
+            "Beckmann sampling acceptance disagrees with the solid-angle PDF integral.");
+        std::cout << "PASS: Beckmann Eval/Pdf match Mitsuba, sampled weights match Eval*cos/Pdf, "
+            << "valid directions " << fraction << " vs integrated PDF " << integral << ".\n";
     }
 }
 
@@ -345,6 +430,7 @@ int main(int argc, char **argv)
             seed += 7919;
         }
         ValidateEdgesAndEval(probe);
+        ValidateBeckmann(probe);
         if (writeSamples)
         {
             report.flush(); samples.flush();

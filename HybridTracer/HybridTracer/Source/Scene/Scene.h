@@ -16,7 +16,7 @@ struct SceneObject
     Transform ObjectTransform;
 };
 
-enum class SceneShape { Cube, Plane };
+enum class SceneShape { Cube, Plane, Mesh };
 
 struct SceneObjectDescription
 {
@@ -28,6 +28,10 @@ struct SceneObjectDescription
     std::optional<DirectX::XMFLOAT4X4> World;
     bool TwoSided = false;
     unsigned int EmitterLight = 0;
+    std::size_t GeometryIndex = 0; // Index in the scene's mesh array when Shape is Mesh.
+    HybridBSDF::Model BsdfModel = HybridBSDF::Model::Diffuse;
+    HybridBSDF::InterfaceIor Ior;
+    HybridBSDF::ConductorParameters Conductor;
 };
 
 class Scene
@@ -35,7 +39,8 @@ class Scene
 public:
     void Initialize(
         ID3D12Device *device);
-    void Initialize(ID3D12Device *device, const std::vector<SceneObjectDescription> &objects);
+    void Initialize(ID3D12Device *device, const std::vector<SceneObjectDescription> &objects,
+        const std::vector<MeshDescription> &meshes = {});
     // Transfers resource ownership; add before building the static OptiX scene.
     void AddObject(std::unique_ptr<Mesh> mesh, std::unique_ptr<Material> material, const Transform &transform);
     // Configure lights before initializing the hybrid frame pipeline.

@@ -23,7 +23,7 @@ namespace
         ~RuntimeProgram() { if (Program) nvrtcDestroyProgram(&Program); }
     };
 
-    void CompileKernel(CUdevice device, CUmodule &module, CUfunction &kernel)
+    void CompileKernel(CUdevice device, CUmodule &module, CUfunction &kernel, const char *entryPoint)
     {
         wchar_t executable[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, executable, MAX_PATH);
@@ -55,7 +55,7 @@ namespace
         std::vector<char> ptx(bytes);
         CheckNvrtc(nvrtcGetPTX(program.Program, ptx.data()), "nvrtcGetPTX");
         CheckCuda(cuModuleLoadData(&module, ptx.data()), "cuModuleLoadData(position)");
-        CheckCuda(cuModuleGetFunction(&kernel, module, "ReconstructWorldPosition"), "cuModuleGetFunction(position)");
+        CheckCuda(cuModuleGetFunction(&kernel,module,entryPoint), "cuModuleGetFunction(position)");
         std::cout << "Position CUDA kernel compiled with NVRTC for compute_" << major << minor << '\n';
     }
 }
@@ -70,7 +70,7 @@ CudaDepthPositionReader::~CudaDepthPositionReader()
     if (mHostAlbedo) cuMemFreeHost(mHostAlbedo);
     if (mHostSurface) cuMemFreeHost(mHostSurface);
     if (mDeviceSurface) cuMemFree(mDeviceSurface);
-    for (size_t i = 0; i < 2; ++i)
+    for (size_t i = 0; i < mSurfaceTextureCount; ++i)
     {
         if (mSurfaceSource[i]) cuMemFree(mSurfaceSource[i]);
         if (mSurfaceMipmaps[i]) cuMipmappedArrayDestroy(mSurfaceMipmaps[i]);
@@ -89,14 +89,15 @@ CudaDepthPositionReader::~CudaDepthPositionReader()
 }
 
 void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *depth,
-    ID3D12Resource *normal, ID3D12Resource *albedo, bool enableReadback)
+    ID3D12Resource *normal, ID3D12Resource *albedo, bool enableReadback, ID3D12Resource *objectKey,
+    DepthEncoding encoding)
 {
     if (mDepth) throw std::runtime_error("CudaDepthPositionReader is already initialized.");
     const auto desc = depth->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != DXGI_FORMAT_R32_FLOAT ||
         desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
         throw std::runtime_error("Position reader requires a single-mip R32_FLOAT 2D render target.");
-    if ((normal == nullptr) != (albedo == nullptr))
+    if ((normal == nullptr) != (albedo == nullptr) || (objectKey && !normal))
         throw std::runtime_error("Pass both Normal and Albedo for surface inputs.");
     const CUdevice cudaDevice = FindCudaDevice(device);
     mDepth = depth;
@@ -116,7 +117,8 @@ void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *d
         CheckCuda(cuMemAllocHost(reinterpret_cast<void **>(&mHostPositions), positionBytes), "cuMemAllocHost(positions)");
     }
     CheckCuda(cuMemAllocHost(reinterpret_cast<void **>(&mHostMatrix), 16*sizeof(float)), "cuMemAllocHost(matrix)");
-    CompileKernel(cudaDevice, mModule, mKernel);
+    const auto *entryPoint = encoding == DepthEncoding::LinearView ? "ReconstructLinearDepth" : "ReconstructWorldPosition";
+    CompileKernel(cudaDevice,mModule,mKernel,entryPoint);
 
     WinHandle handle;
     CheckHR(device->CreateSharedHandle(depth, nullptr, GENERIC_ALL, nullptr, &handle.Value), "CreateSharedHandle(depth)");
@@ -143,10 +145,12 @@ void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *d
     if (normal && albedo)
     {
         const size_t pixels = static_cast<size_t>(mWidth)*mHeight;
-        ID3D12Resource *textures[] = {normal, albedo};
-        const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
-        const size_t bytesPerPixel[] = {8, 4};
-        for (size_t i = 0; i < 2; ++i)
+        ID3D12Resource *textures[] = {normal, albedo, objectKey};
+        const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT};
+        const CUarray_format cudaFormats[] = {CU_AD_FORMAT_HALF, CU_AD_FORMAT_UNSIGNED_INT8, CU_AD_FORMAT_UNSIGNED_INT32};
+        const size_t bytesPerPixel[] = {8, 4, 4};
+        mSurfaceTextureCount = objectKey ? SurfaceTextureSlots : SurfaceTextureSlots-1;
+        for (size_t i = 0; i < mSurfaceTextureCount; ++i)
         {
             const auto textureDesc = textures[i]->GetDesc();
             if (textureDesc.Width != mWidth || textureDesc.Height != mHeight ||
@@ -167,8 +171,8 @@ void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *d
             CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC textureMapping = {};
             textureMapping.arrayDesc.Width = mWidth;
             textureMapping.arrayDesc.Height = mHeight;
-            textureMapping.arrayDesc.Format = i == 0 ? CU_AD_FORMAT_HALF : CU_AD_FORMAT_UNSIGNED_INT8;
-            textureMapping.arrayDesc.NumChannels = 4;
+            textureMapping.arrayDesc.Format = cudaFormats[i];
+            textureMapping.arrayDesc.NumChannels = i == 2 ? 1 : 4;
             textureMapping.arrayDesc.Flags = CUDA_ARRAY3D_COLOR_ATTACHMENT;
             textureMapping.numLevels = 1;
             CheckCuda(cuExternalMemoryGetMappedMipmappedArray(&mSurfaceMipmaps[i], mSurfaceMemory[i],
@@ -222,13 +226,13 @@ void CudaDepthPositionReader::Enqueue(ID3D12CommandQueue *queue, UINT64 value, c
     RecordCudaTiming(timing,CudaTimingMark::InputsCopied,mStream);
     void *arguments[] = {&mDeviceDepth, &mDeviceMatrix, &mDevicePositions, &mWidth, &mHeight};
     CheckCuda(cuLaunchKernel(mKernel, (mWidth+15)/16, (mHeight+15)/16, 1, 16, 16, 1,
-        0, mStream, arguments, nullptr), "cuLaunchKernel(ReconstructWorldPosition)");
+        0, mStream, arguments, nullptr), "cuLaunchKernel(position reconstruction)");
     RecordCudaTiming(timing,CudaTimingMark::PositionEnd,mStream);
     const size_t pixels = static_cast<size_t>(mWidth)*mHeight;
     if (mSurfaceKernel)
     {
-        const size_t bytesPerPixel[] = {8, 4};
-        for (size_t i = 0; i < 2; ++i)
+        const size_t bytesPerPixel[] = {8, 4, 4};
+        for (size_t i = 0; i < mSurfaceTextureCount; ++i)
         {
             CUDA_MEMCPY2D textureCopy = {};
             textureCopy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
@@ -240,7 +244,7 @@ void CudaDepthPositionReader::Enqueue(ID3D12CommandQueue *queue, UINT64 value, c
             CheckCuda(cuMemcpy2DAsync(&textureCopy, mStream), "cuMemcpy2DAsync(surface source)");
         }
         RecordCudaTiming(timing,CudaTimingMark::AttributesCopied,mStream);
-        void *surfaceArguments[] = {&mDevicePositions, &mSurfaceSource[0], &mSurfaceSource[1],
+        void *surfaceArguments[] = {&mDevicePositions, &mSurfaceSource[0], &mSurfaceSource[1], &mSurfaceSource[2],
             &mDeviceSurface, &mWidth, &mHeight};
         CheckCuda(cuLaunchKernel(mSurfaceKernel, (mWidth+15)/16, (mHeight+15)/16, 1, 16, 16, 1,
             0, mStream, surfaceArguments, nullptr), "cuLaunchKernel(BuildSurfaceInputs)");

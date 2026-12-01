@@ -224,6 +224,19 @@ namespace
             WriteMatrix(out,object.ObjectTransform.GetWorldMatrix());
             out << ", \"reflectance\":";
             WriteVector(out,object.MaterialData->Albedo);
+            if (object.MaterialData->BsdfModel == HybridBSDF::Model::Mirror) out << ", \"bsdf\":\"mirror\"";
+            if (object.MaterialData->BsdfModel == HybridBSDF::Model::Dielectric)
+                out << ", \"bsdf\":\"dielectric\", \"int_ior\":" << object.MaterialData->Ior.Interior
+                    << ", \"ext_ior\":" << object.MaterialData->Ior.Exterior;
+            if (object.MaterialData->BsdfModel == HybridBSDF::Model::RoughConductor)
+            {
+                const auto &metal = object.MaterialData->Conductor;
+                out << ", \"bsdf\":\"roughconductor\", \"distribution\":\"beckmann\", \"alpha\":" << metal.Alpha
+                    << ", \"eta\":";
+                WriteVector(out,{metal.Eta.X,metal.Eta.Y,metal.Eta.Z});
+                out << ", \"k\":";
+                WriteVector(out,{metal.K.X,metal.K.Y,metal.K.Z});
+            }
             if (object.MaterialData->TwoSided) out << ", \"two_sided\":true";
             if (object.MaterialData->EmitterLight) out << ", \"emitter_light\":" << object.MaterialData->EmitterLight;
             const auto &vertices = object.MeshData->GetVertices();
@@ -253,58 +266,67 @@ namespace
         if (!out) throw std::runtime_error("Cannot write CompositeScene.json.");
     }
     double SRGB(double x) { return x <= 0.0031308 ? 12.92*x : 1.055*std::pow(x,1.0/2.4)-0.055; }
+    void ValidateObjectKeys(const std::vector<SurfaceInput> &surfaces, const Scene &scene)
+    {
+        const auto &objects = scene.GetObjects();
+        for (const auto &surface : surfaces)
+        {
+            if (surface.Position.Valid == 0)
+            {
+                if (surface.ObjectKey != 0) throw std::runtime_error("Background surface has an object key.");
+                continue;
+            }
+            const auto id = SurfaceObjectId(surface.ObjectKey);
+            if (!id || id > objects.size()) throw std::runtime_error("Raster object key is out of range.");
+            const auto &albedo = objects[id-1].MaterialData->Albedo;
+            constexpr float tolerance = 0.5f/255.0f + 0.00001f;
+            if (std::abs(surface.AlbedoR-albedo.x) > tolerance ||
+                std::abs(surface.AlbedoG-albedo.y) > tolerance || std::abs(surface.AlbedoB-albedo.z) > tolerance)
+                throw std::runtime_error("Raster object key selects a different material than the G-buffer albedo.");
+        }
+    }
+
     void ValidateColor(const std::vector<uint8_t> &albedo, const std::vector<uint16_t> &normal,
         const std::vector<float> &depth, const std::vector<uint16_t> &hdr, const std::vector<uint8_t> &display,
-        const std::vector<ShadowResult> &shadow, const std::vector<IndirectLighting> &indirect, const DirectionalLight &light, HybridView view,
+        const std::vector<ShadowResult> &shadow, const std::vector<IndirectLighting> &lighting, HybridView view,
         float exposure, UINT width, UINT height, UINT frame, UINT maxIndirectBounces, bool checkFixture)
     {
         double maxHDR = 0, maxHDRError = 0;
         int maxByteError = 0;
-        size_t darkened = 0, lowSRGB = 0, indirectLit = 0, additionalLit = 0;
-        const bool additional = indirect.size() == depth.size()*AdditionalLightingPlanes;
+        size_t darkened = 0, lowSRGB = 0, indirectLit = 0, directLit = 0;
+        const auto pixels = depth.size();
+        const bool mixedLighting = lighting.size() == pixels*MixedLightingPlanes;
         for (size_t i = 0; i < depth.size(); ++i)
         {
             const bool background = depth[i] >= 1;
             const double rawN[] = {PackedVector::XMConvertHalfToFloat(normal[i*4]),
                 PackedVector::XMConvertHalfToFloat(normal[i*4+1]),PackedVector::XMConvertHalfToFloat(normal[i*4+2])};
-            const double length = std::sqrt(rawN[0]*rawN[0]+rawN[1]*rawN[1]+rawN[2]*rawN[2]);
-            const double cosine = background ? 0 : std::max(0.0,(rawN[0]*light.Direction.x+rawN[1]*light.Direction.y+rawN[2]*light.Direction.z)/length);
-            const double visibility = view == HybridView::Unshadowed ? 1 : shadow[i].Visibility;
-            const double colors[] = {light.Color.x,light.Color.y,light.Color.z};
             const double bg[] = {0.08,0.12,0.18};
-            if (!background && shadow[i].Visibility == 0 && cosine > 0.1) ++darkened;
-            const auto &bounce = indirect[i];
+            const auto &bounce = lighting[i];
             if (bounce.Valid != (background ? 0u : 1u) || !std::isfinite(bounce.R) || !std::isfinite(bounce.G) ||
                 !std::isfinite(bounce.B) || bounce.R < 0 || bounce.G < 0 || bounce.B < 0 ||
                 (background && (bounce.R != 0 || bounce.G != 0 || bounce.B != 0)))
                 throw std::runtime_error("Invalid indirect radiance/background contract.");
             if (bounce.R+bounce.G+bounce.B > 0) ++indirectLit;
             const float gi[] = {bounce.R,bounce.G,bounce.B};
-            double extra[3] = {}, visibilityView = shadow[i].Visibility;
-            if (additional)
-            {
-                const auto &d = indirect[i+AdditionalDirectPlane*depth.size()];
-                const auto &u = indirect[i+AdditionalUnshadowedPlane*depth.size()];
-                const double visibleColors[] = {d.R,d.G,d.B}, openColors[] = {u.R,u.G,u.B};
-                double visibleSum = 0, openSum = 0;
-                for (size_t c = 0; c < 3; ++c)
-                {
-                    if (!std::isfinite(openColors[c]) || !std::isfinite(visibleColors[c]) ||
-                        visibleColors[c] < 0 || visibleColors[c] > openColors[c])
-                        throw std::runtime_error("Invalid additional direct radiance or shadow coverage.");
-                    const double directional = (double(albedo[i*4+c])/255)*colors[c]*cosine*light.Intensity/3.14159265358979323846;
-                    visibleSum += directional*shadow[i].Visibility+visibleColors[c];
-                    openSum += directional+openColors[c];
-                    extra[c] = view == HybridView::Unshadowed ? openColors[c] : visibleColors[c];
-                }
-                if (d.Valid != bounce.Valid || u.Valid != bounce.Valid || (background && openSum != 0))
-                    throw std::runtime_error("Additional light did not preserve background validity.");
-                if (d.R+d.G+d.B > 0) ++additionalLit;
-                visibilityView = openSum > 0 ? visibleSum/openSum : 0;
-            }
+            const auto &open = lighting[i+UnshadowedDirectPlane*pixels];
+            const float visibility = shadow[i].Visibility;
+            const auto visible = mixedLighting ? lighting[i+ShadowedDirectPlane*pixels] :
+                IndirectLighting{open.R*visibility,open.G*visibility,open.B*visibility,open.Valid};
+            const double openRGB[] = {open.R,open.G,open.B}, visibleRGB[] = {visible.R,visible.G,visible.B};
+            const double openSum = openRGB[0]+openRGB[1]+openRGB[2];
+            const double visibleSum = visibleRGB[0]+visibleRGB[1]+visibleRGB[2];
+            if (visible.Valid != bounce.Valid || open.Valid != bounce.Valid || (background && openSum != 0))
+                throw std::runtime_error("Direct light did not preserve background validity.");
+            if (visibleSum < openSum) ++darkened;
+            if (visibleSum > 0) ++directLit;
+            const double visibilityView = mixedLighting ? (openSum > 0 ? visibleSum/openSum : 0) : visibility;
             for (size_t c = 0; c < 3; ++c)
             {
-                const double direct = (double(albedo[i*4+c])/255)*colors[c]*cosine*light.Intensity*visibility/3.14159265358979323846+extra[c];
+                if (!std::isfinite(openRGB[c]) || !std::isfinite(visibleRGB[c]) ||
+                    visibleRGB[c] < 0 || visibleRGB[c] > openRGB[c])
+                    throw std::runtime_error("Invalid direct radiance or shadow coverage.");
+                const double direct = view == HybridView::Unshadowed ? openRGB[c] : visibleRGB[c];
                 double expectedHDR = background ? (view == HybridView::Indirect ? 0 : bg[c]) :
                     view == HybridView::Shadow ? visibilityView : view == HybridView::Direct ? direct :
                     view == HybridView::Indirect ? gi[c] : direct+gi[c];
@@ -313,7 +335,7 @@ namespace
                 maxHDRError = std::max(maxHDRError,error);
                 maxHDR = std::max(maxHDR,actualHDR);
                 if (!std::isfinite(actualHDR) || error > 0.002*std::max(1.0,expectedHDR))
-                    throw std::runtime_error("Composite HDR differs from independent CPU lighting at frame " + std::to_string(frame)+" pixel "+std::to_string(i));
+                    throw std::runtime_error("Composite HDR differs from CPU compositing at frame " + std::to_string(frame)+" pixel "+std::to_string(i));
                 double expectedDisplay = 0;
                 if (view >= HybridView::Albedo && view <= HybridView::Depth)
                 {
@@ -341,7 +363,7 @@ namespace
         {
             if ((indirectLit != 0) != (maxIndirectBounces != 0))
                 throw std::runtime_error("Indirect illumination disagrees with the enabled bounce limit.");
-            if (additional && !additionalLit) throw std::runtime_error("The scene received no additional direct light.");
+            if (!directLit) throw std::runtime_error("The scene received no direct light.");
             if (!darkened) throw std::runtime_error("Fixture has no directly lit surface that should be darkened by a shadow.");
             if (frame == 6 && maxHDR <= 1) throw std::runtime_error("Bright fixture did not exercise HDR values above 1.");
             if (frame == 7 && lowSRGB == 0) throw std::runtime_error("Dim fixture did not exercise linear sRGB segment.");
@@ -426,7 +448,7 @@ namespace
         const size_t pixels = static_cast<size_t>(width)*height;
         const size_t shadowBytes = pixels*sizeof(ShadowResult);
         auto shadowReadback = Buffer(device,shadowBytes);
-        const size_t lightingRecords = pixels*(additional ? AdditionalLightingPlanes : 1u);
+        const size_t lightingRecords = pixels*(additional ? MixedLightingPlanes : DirectionalLightingPlanes);
         const size_t indirectBytes = lightingRecords*sizeof(IndirectLighting);
         auto indirectReadback = Buffer(device,indirectBytes);
         std::vector<IndirectLighting> cudaIndirect(lightingRecords), dxIndirect(lightingRecords);
@@ -496,6 +518,7 @@ namespace
             CheckCuda(cuCtxSetCurrent(pipeline.GetCudaContext()),"cuCtxSetCurrent(validation)");
             CheckCuda(cuMemcpyDtoH(cudaShadow.data(),pipeline.GetDeviceShadow(),shadowBytes),"cuMemcpyDtoH(shadow diagnostic)");
             CheckCuda(cuMemcpyDtoH(surfaces.data(),pipeline.GetDeviceSurfaces(),pixels*sizeof(SurfaceInput)),"cuMemcpyDtoH(surface diagnostic)");
+            ValidateObjectKeys(surfaces,scene);
             const D3D12_RANGE range = {0,shadowBytes}, none = {0,0};
             void *mapped = nullptr;
             CheckHR(shadowReadback->Map(0,&range,&mapped),"Map(shared shadow readback)");
@@ -510,13 +533,30 @@ namespace
             indirectReadback->Unmap(0,&none);
             if (std::memcmp(dxIndirect.data(),cudaIndirect.data(),indirectBytes) != 0)
                 throw std::runtime_error("CUDA->DX12 indirect bytes differ.");
-            ValidateShadowResults(dxShadow.data(),surfaces.data(),scene,pipeline.GetShadowSettings(),width,height,frame,nullptr,!sceneCamera);
+            const bool hasDirectionalIrradiance = light.Color.x*light.Intensity > 0 ||
+                light.Color.y*light.Intensity > 0 || light.Color.z*light.Intensity > 0;
+            if (scene.GetAdditionalLights().empty() || hasDirectionalIrradiance)
+            {
+                ValidateShadowResults(dxShadow.data(),surfaces.data(),scene,pipeline.GetShadowSettings(),
+                    width,height,frame,nullptr,!sceneCamera);
+            }
+            else
+            {
+                for (size_t pixel = 0; pixel < surfaces.size(); ++pixel)
+                {
+                    const unsigned int valid = surfaces[pixel].Position.Valid == 1.0f ? 1u : 0u;
+                    const auto &shadow = dxShadow[pixel];
+                    if (shadow.Valid != valid || shadow.Visibility != static_cast<float>(valid) ||
+                        shadow.Blocker != 0 || shadow.HitDistance != 0.0f)
+                        throw std::runtime_error("Unused directional shadow must report neutral visibility.");
+                }
+            }
             const auto albedo = readbacks[0].Read<uint8_t>();
             const auto normal = readbacks[1].Read<uint16_t>();
             const auto depth = readbacks[2].Read<float>();
             const auto hdr = readbacks[3].Read<uint16_t>();
             const auto display = readbacks[4].Read<uint8_t>();
-            ValidateColor(albedo,normal,depth,hdr,display,dxShadow,dxIndirect,pipeline.GetFrameLight(),
+            ValidateColor(albedo,normal,depth,hdr,display,dxShadow,dxIndirect,
                 views[frame],exposure,width,height,frame,maxIndirectBounces,checkFixture);
             if (frame == 0) firstLit = display;
             if (frame == 1) firstUnshadowed = display;
@@ -533,9 +573,7 @@ namespace
                     CheckHR(allocators[1]->Reset(),"Reset(linear capture allocator)");
                     auto *list = lists[1].Get();
                     CheckHR(list->Reset(allocators[1].Get(),nullptr),"Reset(linear capture list)");
-                    for (auto *source : {pipeline.GetAlbedo(),pipeline.GetNormal(),pipeline.GetDepth()})
-                        Transition(list,source,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
-                    pipeline.RecordComposite(list,rtv,view,exposure);
+                    pipeline.RecordComposite(list,rtv,view,exposure,true);
                     list->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
                     readbacks[3].Copy(list);
                     CheckHR(list->Close(),"Close(linear capture)");

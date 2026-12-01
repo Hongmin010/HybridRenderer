@@ -1,6 +1,6 @@
-# 간접광 프레임 누적
+# 조명 프레임 누적
 
-검증한 1회 반사 indirect radiance를 같은 화면 픽셀에서 시간 평균한다.
+직접광과 간접광의 선형 radiance를 같은 화면 픽셀에서 시간 평균한다.
 메인은 기본 ON, 4 spp/frame이며 camera/light가 유지되면 표본이 계속 쌓인다.
 
 ```text
@@ -9,10 +9,11 @@ Raster → SurfaceInput → OptiX Trace → TemporalAccumulation → Composite �
 
 ## 계산과 자원
 
-각 픽셀은 float RGB 평균/Valid 16 bytes와 uint count 4 bytes를 가진다.
-매 프레임의 선형 HDR 간접광 x에 대해 `mean += (x - mean) / count`를 적용한다.
+각 픽셀은 조명 출력 하나당 float RGB 평균과 Valid에 16 bytes를 쓰며, uint count 4 bytes를 공유한다.
+매 프레임의 선형 RGB 출력 x에 대해 `mean += (x - mean) / count`를 적용한다.
 같은 epoch 안에서는 spp가 고정되므로 프레임 평균은 동일 가중치의 sample 평균이다.
-직접광은 현재 프레임에서 계산하고, ToneMap/sRGB는 누적 후에 적용한다.
+방향광 그림자는 현재 프레임의 마스크로 판정한다. 여러 광원이 있으면 그림자를 반영한 직접광도 별도로 누적한다.
+ToneMap/sRGB는 누적 후에 적용한다.
 albedo/cosine/PDF를 누적 단계에서 다시 곱하지 않는다. 프레임 전체 합을 저장하지 않는다.
 
 배경은 RGB/Valid/count=0으로 쓴다. 검정 표면의 유효한 0 radiance는 표본으로 센다.
@@ -20,8 +21,8 @@ albedo/cosine/PDF를 누적 단계에서 다시 곱하지 않는다. 프레임 �
 현재 정적 장면/고정 카메라에서는 foreground의 count가 전체 history frame 수와 같다.
 CPU는 전체 epoch의 frame 수와 최대 nominal spp를 표시하며 이미지 count를 읽지 않는다.
 
-1280×720의 추가 history 메모리는 20 bytes/pixel, 약 18.4 MB다.
-기존 CUDA context/stream을 빌리고 Trace → 누적 kernel → 공유 indirect copy 순서로 실행한다.
+1280×720에서 history는 방향광만 있는 씬에서 약 33.2 MB, 여러 광원이 있는 씬에서 약 47.9 MB를 사용한다.
+기존 CUDA context/stream을 빌리고 Trace → 누적 kernel → 공유 조명 버퍼 복사 순서로 실행한다.
 기존 출력 완료 fence가 history까지 보호한다. 프레임 자원은 현재처럼 한 세트다.
 메인은 픽셀 readback이나 누적 전용 CPU/GPU 완료 대기를 추가하지 않는다.
 

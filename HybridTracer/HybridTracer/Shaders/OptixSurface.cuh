@@ -22,7 +22,7 @@ namespace HybridSurface
             isfinite(ray.TMin) && isfinite(ray.TMax) && ray.TMin >= 0 && ray.TMax > ray.TMin;
     }
     // Closest-hit context only. Native triangle attributes and per-object SBT data.
-    __device__ __forceinline__ SurfaceHit ReadCurrentHit(const SceneHitData &data)
+    __device__ __forceinline__ SurfaceHit ReadCurrentHit(const SceneHitData &data, const TraceMaterial &material)
     {
         SurfaceHit hit = {};
         const unsigned int primitive = optixGetPrimitiveIndex();
@@ -45,9 +45,10 @@ namespace HybridSurface
         hit.GeometricNormalX = geometric.x; hit.GeometricNormalY = geometric.y; hit.GeometricNormalZ = geometric.z;
         hit.ShadingNormalX = shading.x; hit.ShadingNormalY = shading.y; hit.ShadingNormalZ = shading.z;
         hit.BarycentricU = bary.x; hit.BarycentricV = bary.y;
-        hit.AlbedoR = data.AlbedoR; hit.AlbedoG = data.AlbedoG; hit.AlbedoB = data.AlbedoB;
+        const auto albedo = material.Bsdf.Reflectance;
+        hit.AlbedoR = albedo.X; hit.AlbedoG = albedo.Y; hit.AlbedoB = albedo.Z;
         hit.ObjectIndex = data.ObjectIndex; hit.PrimitiveIndex = primitive;
-        hit.TwoSided = data.TwoSided;
+        hit.TwoSided = material.TwoSided;
         hit.Valid = 1; hit.FrontFace = optixIsFrontFaceHit() ? 1u : 0u;
         return hit;
     }

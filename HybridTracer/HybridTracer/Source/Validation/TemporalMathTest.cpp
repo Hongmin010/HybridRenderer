@@ -95,6 +95,6 @@ namespace
 }
 int main()
 {
-    try { Run(1); Run(AdditionalLightingPlanes); return 0; }
+    try { Run(1); Run(DirectionalLightingPlanes); Run(MixedLightingPlanes); return 0; }
     catch (const std::exception &error) { std::cerr<<"FAIL: "<<error.what()<<'\n'; return 1; }
 }

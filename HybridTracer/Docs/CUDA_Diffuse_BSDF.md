@@ -11,8 +11,8 @@ Ambient는 제거했다. 전체 CTest는 15개다. 아래는 BSDF 모듈 자체�
 
 | 파일 | 역할 |
 |---|---|
-| Shaders/DiffuseBSDFTypes.h | host/device 공통 Vector3 및 32-byte DiffuseSample |
-| Shaders/DiffuseBSDF.cuh | 공용 CUDA SampleDiffuse / EvalDiffuseBRDF / PdfDiffuse |
+| Shaders/BSDFTypes.h | host/device 공통 재질 파라미터와 반사·투과 이벤트를 담은 36-byte SampleResult |
+| Shaders/BSDF.cuh | 공통 Eval / Sample / Pdf와 Lambert·거울·매끈한 유리·Beckmann 거친 금속 구현 |
 | Shaders/DiffuseBSDFProbe.cu | 공용 함수를 호출해 기여값을 계산하는 진단 커널 |
 | Shaders/DiffuseBSDFProbeData.h | 진단 input/output ABI, 정규 렌더 출력과 분리 |
 | Source/Validation/DiffuseBSDFTest.cpp | CUDA Driver/NVRTC 실행, 독립적인 CPU 수식·분포 검사 |
@@ -20,20 +20,33 @@ Ambient는 제거했다. 전체 CTest는 15개다. 아래는 BSDF 모듈 자체�
 함수 의미:
 
 ```text
-EvalDiffuseBRDF(albedo, N, incoming, outgoing)
+Eval(bsdf, N, incoming, outgoing)
     -> raw albedo/pi
 
-PdfDiffuse(N, incoming, outgoing)
+Pdf(bsdf, N, incoming, outgoing)
     -> max(dot(normalize(N), incoming),0)/pi  [solid-angle density]
 
-SampleDiffuse(albedo, N, outgoing, u1, u2)
-    -> world direction / solid-angle PDF / BRDF*cos/PDF weight / Valid
+Sample(bsdf, N, outgoing, u1, u2)
+    -> world direction / solid-angle PDF / BRDF*cos/PDF weight / SolidAngle
 ```
 
 벡터는 모두 표면에서 바깥으로 향한다. incoming은 앞으로 빛을 받아올 방향이며,
 outgoing은 카메라 또는 이전 경로 정점 쪽 방향이다. N과 두 방향은 finite unit vector를
 요구하며 length-squared 오차 1e-4 이내를 허용한다. 유효 N은 내부에서 다시 정규화한다.
 같은 정상 쪽 반구의 반사만 지원한다. backside/horizon은 0이며 투과나 양면 BSDF는 없다.
+
+위 수식은 현재 지원하는 램버트 모델에 해당한다. `Eval`과 `Pdf`는 연속 방향을 평가하고,
+`SampleResult.Measure`는 반환된 확률이 입체각 밀도인지 이산 확률질량인지 나타낸다.
+램버트의 유효 샘플은 `SolidAngle`이다. 이상적인 거울은 `Discrete`와 확률질량 1을 돌려주며
+반사 방향은 `2 dot(N, outgoing) N - outgoing`이다. 거울의 `Sample.Weight`는 선형 RGB 반사율이다.
+매끈한 유리도 `Discrete` 샘플을 돌려준다. 표면의 앞뒷면에 따라 굴절률을 선택하고
+프레넬 확률로 반사 또는 투과 이벤트를 정한다. 투과 가중치는 선형 RGB 투과 색에
+복사휘도 변환 계수를 곱한 값이다.
+
+등방성 Beckmann 금속은 연속 반사를 사용한다. `Eval`은 Beckmann 분포, Smith 가림, RGB 복소
+굴절률 프레넬을 곱하고, `Pdf`는 미세면 법선 밀도를 입체각 밀도로 변환한다.
+CUDA 검사는 Mitsuba 3.6.0의 BRDF·PDF와 대조하고 샘플 가중치가 `Eval*cos/Pdf`와
+일치하는지 확인한다.
 
 Albedo는 finite linear RGB reflectance [0,1]이다. Sample의 검은 재질도 valid지만 Weight=0이다.
 호출자가 독립적인 uniform u1/u2를 [0,1)에서 공급한다. 이 함수는 난수 생성기 자체가

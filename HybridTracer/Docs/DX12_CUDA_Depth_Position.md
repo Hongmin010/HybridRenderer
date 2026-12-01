@@ -9,6 +9,19 @@
 [Surface 입력 문서](DX12_CUDA_Surface_Inputs.md)에 원본 수치와 MSVC 14.38 확인 결과를
 정리했다. 아래 내용은 Depth/Position 검증 단계의 설명이다.
 
+## 메인 하이브리드 경로
+
+메인은 뷰 공간 깊이 `viewZ`를 R32F에 기록한다. 래스터 셰이더는 투영 행렬이 만든 clip w를
+원근 보간하며, 값 0은 배경이다. CPU는 inverse View의 right와 up에 투영 x/y 스케일의
+역수를 적용한 카메라 축을 넘긴다.
+
+```text
+ray = forward + ndcX * (right / projectionX) + ndcY * (up / projectionY)
+worldPosition = cameraOrigin + viewZ * ray
+```
+
+아래의 투영 깊이 복원은 기존 interop 진단에서 검사한다.
+
 ## 입력과 출력
 
 | 데이터 | 규약 |
@@ -190,3 +203,4 @@ Position CSV는 프레임마다 네 SceneObject의 대표 표본을 하나씩 �
 [NVRTC 12.0.1](https://docs.nvidia.com/cuda/archive/12.0.1/nvrtc/index.html),
 [CUDA 외부 리소스 API](https://docs.nvidia.com/cuda/archive/12.0.1/cuda-driver-api/group__CUDA__EXTRES__INTEROP.html),
 [DirectXMath의 화면 좌표 역투영 규약](https://learn.microsoft.com/en-us/windows/win32/api/directxmath/nf-directxmath-xmvector3unproject).
+

@@ -64,7 +64,10 @@ target_link_libraries(HybridTracer PRIVATE
     d3dcompiler
 )
 
-add_library(HybridTracerSceneFile STATIC HybridTracer/Source/Scene/SceneFile.cpp)
+add_library(HybridTracerSceneFile STATIC
+    HybridTracer/Source/Scene/SceneFile.cpp
+    HybridTracer/Source/Scene/ObjMesh.cpp)
+target_include_directories(HybridTracerSceneFile SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/tinyobjloader")
 target_compile_definitions(HybridTracerSceneFile PRIVATE UNICODE _UNICODE NOMINMAX)
 target_compile_options(HybridTracerSceneFile PRIVATE /utf-8 /W4)
 target_link_libraries(HybridTracerSceneFile PRIVATE xmllite shlwapi)
@@ -155,8 +158,8 @@ if(HYBRIDTRACER_BUILD_INTEROP_TEST)
     add_custom_target(HybridTracerDiffuseBSDFRuntime
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:HybridTracerDiffuseBSDFTest>/Shaders"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFTypes.h"
-            "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDF.cuh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDFTypes.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDF.cuh"
             "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFProbeData.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFProbe.cu"
             "$<TARGET_FILE_DIR:HybridTracerDiffuseBSDFTest>/Shaders"
@@ -203,8 +206,8 @@ if(HYBRIDTRACER_BUILD_INTEROP_TEST)
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixSurface.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/IndirectLighting.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixIndirect.cuh"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFTypes.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDF.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDFTypes.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDF.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/SurfaceInput.h"
                 "$<TARGET_FILE_DIR:HybridTracerNormalInteropTest>/Shaders")
         add_test(NAME OptixSceneGAS COMMAND HybridTracerNormalInteropTest --optix-gas --frames 4 --samples)
@@ -236,8 +239,8 @@ if(HYBRIDTRACER_BUILD_INTEROP_TEST)
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixSurface.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/IndirectLighting.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixIndirect.cuh"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFTypes.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDF.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDFTypes.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDF.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/SurfaceInput.h"
                 "$<TARGET_FILE_DIR:HybridTracerSurfaceQueryTest>/Shaders"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HYBRIDTRACER_NVRTC_DLLS} "$<TARGET_FILE_DIR:HybridTracerSurfaceQueryTest>"
@@ -269,8 +272,8 @@ if(HYBRIDTRACER_BUILD_INTEROP_TEST)
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixSurface.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/IndirectLighting.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixIndirect.cuh"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFTypes.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDF.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDFTypes.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDF.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/SurfaceInput.h"
                 "$<TARGET_FILE_DIR:HybridTracerIndirectTest>/Shaders"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HYBRIDTRACER_NVRTC_DLLS} "$<TARGET_FILE_DIR:HybridTracerIndirectTest>"
@@ -322,8 +325,8 @@ if(HYBRIDTRACER_ENABLE_HYBRID_RENDERER)
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixSurface.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/IndirectLighting.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/OptixIndirect.cuh"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDFTypes.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/DiffuseBSDF.cuh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDFTypes.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDF.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/SurfaceInput.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/TemporalAccumulation.cu"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/Fullscreen.hlsli"
@@ -356,6 +359,9 @@ if(HYBRIDTRACER_ENABLE_HYBRID_RENDERER)
     add_test(NAME HybridCompositeMixedLights COMMAND HybridTracerCompositeTest
         --scene "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/Studio.xml" --bounces 2)
     set_tests_properties(HybridCompositeMixedLights PROPERTIES TIMEOUT 120)
+    add_test(NAME HybridCompositeObjScene COMMAND HybridTracerCompositeTest
+        --scene "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/ObjMeshSample/scene.xml" --bounces 2)
+    set_tests_properties(HybridCompositeObjScene PROPERTIES TIMEOUT 120)
     add_executable(HybridTracerBenchmark
         HybridTracer/Source/Validation/FrameBenchmark.cpp
         HybridTracer/Source/Renderer/DX12Context.cpp

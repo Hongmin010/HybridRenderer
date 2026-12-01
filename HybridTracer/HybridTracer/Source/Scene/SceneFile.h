@@ -19,6 +19,7 @@ struct SceneCamera
 struct SceneDescription
 {
     std::vector<SceneObjectDescription> Objects;
+    std::vector<MeshDescription> Meshes;
     std::vector<SceneLight> Lights;
     std::optional<SceneCamera> Camera;
 

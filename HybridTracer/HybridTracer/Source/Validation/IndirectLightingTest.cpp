@@ -37,7 +37,7 @@ namespace
             const auto &o=scene.GetObjects()[object];
             XMFLOAT4X4 m; XMStoreFloat4x4(&m,o.ObjectTransform.GetWorldMatrix());
             const auto &vertices=o.MeshData->GetVertices(); const auto &indices=o.MeshData->GetIndices();
-            const auto point=[&](uint16_t index)
+            const auto point=[&](MeshIndex index)
             {
                 const auto &v=vertices[index].Position;
                 return V{v.x*double(m._11)+v.y*double(m._21)+v.z*double(m._31)+m._41,
@@ -226,14 +226,32 @@ namespace
             const IndirectSettings settings={0,0.0015f,0,71,float(Pi),float(2*Pi),float(0.5*Pi),spp,1};
             pass.LaunchIndirect(cuda.Input,shadow,settings); const auto result=Read(cuda,pass);
             double error=0;
-            for (const auto &r:result)
+            for (size_t i=0; i<Count; ++i)
             {
+                const auto &r=result[i];
                 Require(r.Valid==1,"Analytic plane lost valid surface.");
                 error=std::max(error,Error({r.R,r.G,r.B},{0.2,0.6,0.15}));
             }
             Require(error<0.000003,"Analytic plane energy/SPP average differs from rho_A*rho_B*E/pi.");
             std::cout<<"PASS: constant-radiance plane, "<<spp<<" spp, "<<Count<<" pixels; expected RGB=(0.2,0.6,0.15), max error="<<error<<".\n";
         }
+        for (size_t i=0; i<Count; ++i)
+        {
+            cuda.Host[i].ObjectKey = 2;
+            cuda.Host[i].AlbedoR = cuda.Host[i].AlbedoG = cuda.Host[i].AlbedoB = 0;
+        }
+        Upload(cuda);
+        const ShadowSettings primaryLight={0,1,0,0.001f,0.0001f,100000};
+        const IndirectSettings primary={0,0.0015f,0,71,float(Pi),float(2*Pi),float(0.5*Pi),1,0};
+        pass.LaunchIndirect(cuda.Input,primaryLight,primary);
+        const auto lighting = Read(cuda,pass);
+        for (size_t i=0; i<Count; ++i)
+        {
+            const auto &direct = lighting[UnshadowedDirectPlane*Count+i];
+            Require(direct.Valid == 1 && Error({direct.R,direct.G,direct.B},{0.25,1,0.375}) < 1e-6,
+                "Primary directional lighting must use the table reflectance even at zero bounces.");
+        }
+        std::cout<<"PASS: first-hit directional radiance matches table reflectance and analytic Lambert lighting.\n";
         // Host-side validation must reject unsupported lighting, before optixLaunch.
         auto invalid=IndirectSettings{0,1,0,1,1,1,1,0,1};
         bool rejected=false; try { pass.LaunchIndirect(cuda.Input,shadow,invalid); } catch (const std::exception &) { rejected=true; }
@@ -277,7 +295,7 @@ namespace
             pass.LaunchIndirect(cuda.Input,shadow,settings);
             const auto result=Read(cuda,pass);
             double maxError=0;
-            for (size_t i=0;i<result.size();++i)
+            for (size_t i=0;i<Count;++i)
             {
                 const auto &pixel=result[i];
                 Require(pixel.Valid==(i==0 ? 0u:1u),"Changing bounce limit changed surface validity.");
@@ -288,6 +306,153 @@ namespace
             }
             std::cout<<"PASS: analytic ceiling/floor, "<<bounces<<" indirect bounces; max linear RGB error="<<maxError<<".\n";
         }
+    }
+
+    void AnalyticMirror(ID3D12Device *device,Cuda &cuda)
+    {
+        using HybridBSDF::Model;
+        Scene scene;
+        auto addPlane = [&](float x0,float x1,float y,float z0,float z1,bool up,Model model,XMFLOAT3 color)
+        {
+            const XMFLOAT3 normal = {0,up ? 1.0f : -1.0f,0};
+            auto mesh = std::make_unique<Mesh>();
+            const std::vector<MeshIndex> indices = up ? std::vector<MeshIndex>{0,2,1,0,3,2} :
+                std::vector<MeshIndex>{0,1,2,0,2,3};
+            mesh->Initialize(device,{{{x0,y,z0},normal},{{x1,y,z0},normal},
+                {{x1,y,z1},normal},{{x0,y,z1},normal}},indices);
+            auto material = std::make_unique<Material>();
+            material->BsdfModel = model;
+            material->Albedo = color;
+            scene.AddObject(std::move(mesh),std::move(material),Transform{});
+        };
+        addPlane(-4,4,0,-1,1,true,Model::Mirror,{0.8f,0.5f,0.25f});
+        addPlane(-2,-1,2,-0.4f,0.4f,false,Model::Mirror,{0.5f,0.6f,0.7f});
+        addPlane(1.7f,2,0.6f,0.19f,0.27f,false,Model::Diffuse,{0,0,0});
+        OptixSceneGAS gas; gas.Initialize(cuda.Context,cuda.Stream); gas.Build(scene);
+        OptixTracePass pass;
+        pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true,true,{
+            RectangleLight{{1.75f,1,0},{0.22f,0,0},{0,0,0.38f},{1,2,3},2},
+            RectangleLight{{-2.625f,0.5f,0},{0.24f,0,0},{0,0,-0.24f},{2,1,1},3},
+            PointLight{{3,3,0},{1,1,1},8}});
+        const ShadowSettings shadow={0,1,0,0.001f,0.0001f,100};
+        const SurfaceInput probes[] = {
+            {{2,0,0,1},0,1,0,2,0,0,0,1},
+            {{0,0,0,1},0,1,0,2,0,0,0,1},
+            {{2,0,0.2f,1},0,1,0,2,0,0,0,1},
+            {}};
+        for (size_t i=0; i<Count; ++i) cuda.Host[i]=probes[i%std::size(probes)];
+        Upload(cuda);
+        IndirectSettings settings={3,4,0,11,float(Pi),float(Pi),float(Pi),1,0};
+        std::vector<IndirectLighting> zeroBounce;
+        for (unsigned int bounces : {0u,1u})
+        {
+            settings.MaxBounces = bounces;
+            settings.SamplesPerPixel = bounces ? 8 : 1;
+            settings.Seed += 7;
+            pass.LaunchIndirect(cuda.Input,shadow,settings);
+            const auto lighting = Read(cuda,pass);
+            const V single = {0.8*2,0.5*4,0.25*6};
+            const V twice = {0.8*0.5*6,0.5*0.6*3,0.25*0.7*3};
+            for (size_t i=0; i<Count; ++i)
+            {
+                const auto probe = i%std::size(probes);
+                const auto &open = lighting[UnshadowedDirectPlane*Count+i];
+                const auto &visible = lighting[ShadowedDirectPlane*Count+i];
+                const auto &bounce = lighting[i];
+                Require(open.Valid == (probe == 3 ? 0u : 1u) && visible.Valid == open.Valid && bounce.Valid == open.Valid,
+                    "Mirror lighting changed surface/background validity.");
+                Require(Error({open.R,open.G,open.B},probe == 0 || probe == 2 ? single : V{}) < 1e-6,
+                    "Primary mirror must reflect only the intersected rectangle at full discrete weight.");
+                Require(Error({visible.R,visible.G,visible.B},probe == 0 ? single : V{}) < 1e-6,
+                    "An intervening surface must block the mirror's reflected emitter.");
+                Require(Error({bounce.R,bounce.G,bounce.B},bounces && probe == 1 ? twice : V{}) < 1e-6,
+                    "Secondary mirror must multiply both reflectances by the emitter radiance.");
+            }
+            if (!bounces) zeroBounce = lighting;
+            else Require(std::memcmp(lighting.data()+Count,zeroBounce.data()+Count,
+                (lighting.size()-Count)*sizeof(IndirectLighting)) == 0,
+                "Deterministic mirror direct lighting must be seed/SPP independent.");
+        }
+        IndirectSampleDebug debug = {};
+        CheckCuda(cuMemcpyDtoH(&debug,pass.GetDeviceIndirectDebug()+sizeof(debug),sizeof(debug)),"cuMemcpyDtoH(mirror diagnostics)");
+        Require(debug.SampleValid && debug.Pdf == 1 && debug.Hit.Valid && debug.Hit.ObjectIndex == 1 &&
+            Error({debug.Ray.DirectionX,debug.Ray.DirectionY,debug.Ray.DirectionZ},{-0.6,0.8,0}) < 1e-6,
+            "Mirror ray direction/mass or the reflected mirror hit differs from the analytic path.");
+        std::cout<<"PASS: mirror reflection direction and probability mass, direct visibility and secondary mirror radiance.\n";
+    }
+
+    void AnalyticDielectric(ID3D12Device *device,Cuda &cuda)
+    {
+        SceneObjectDescription slab{SceneShape::Cube};
+        slab.Scale = {4,2,1};
+        slab.BsdfModel = HybridBSDF::Model::Dielectric;
+        slab.Ior = {1.5f,1.0f};
+        Scene scene; scene.Initialize(device,{slab});
+        OptixSceneGAS gas; gas.Initialize(cuda.Context,cuda.Stream); gas.Build(scene);
+        OptixTracePass pass;
+        const double cosT = std::sqrt(1.0-0.4*0.4);
+        const float panelX = static_cast<float>(-2*0.4/cosT-0.6/0.8);
+        pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true,true,{
+            RectangleLight{{panelX,0,2},{0.36f,0,0},{0,-0.4f,0},{2,1,0.5f},3}});
+        const ShadowSettings shadow={0,1,0,0.001f,0.0001f,100};
+        for (size_t i=0; i<Count; ++i) cuda.Host[i]={{0,0,-1,1},0,0,-1,2,0,0,0,1};
+        Upload(cuda);
+        const IndirectSettings entry={3,0,-5,217,0,0,0,1,1};
+        pass.LaunchIndirect(cuda.Input,shadow,entry);
+        const auto through = Read(cuda,pass);
+        std::vector<IndirectSampleDebug> debug(Count);
+        CheckCuda(cuMemcpyDtoH(debug.data(),pass.GetDeviceIndirectDebug(),Count*sizeof(IndirectSampleDebug)),
+            "cuMemcpyDtoH(dielectric entry)");
+
+        const double rs = (0.8-1.5*cosT)/(0.8+1.5*cosT);
+        const double rp = (1.5*0.8-cosT)/(1.5*0.8+cosT);
+        const double fresnel = (rs*rs+rp*rp)/2;
+        size_t reflected = 0, emerged = 0;
+        for (size_t i=0; i<Count; ++i)
+        {
+            const auto &sample = debug[i];
+            const bool reflection = sample.Ray.DirectionZ < 0;
+            const V expected = reflection ? V{-0.6,0,-0.8} : V{-0.4,0,cosT};
+            const double weight = reflection ? 1.0 : 4.0/9.0;
+            Require(sample.SampleValid && std::abs(sample.Pdf-(reflection ? fresnel : 1-fresnel)) < 1e-6 &&
+                Error({sample.Ray.DirectionX,sample.Ray.DirectionY,sample.Ray.DirectionZ},expected) < 1e-6 &&
+                Error({sample.WeightR,sample.WeightG,sample.WeightB},{weight,weight,weight}) < 1e-6,
+                "Dielectric entry direction, Fresnel mass or radiance weight differs from the analytic interface.");
+            if (reflection) ++reflected;
+            else Require(sample.Ray.OriginZ > -1 && sample.Hit.Valid && !sample.Hit.FrontFace && sample.Hit.TwoSided &&
+                std::abs(sample.Hit.PositionZ-1.0f) < 1e-6,
+                "Transmitted ray must enter the slab and reach its exiting surface.");
+
+            const auto &open = through[UnshadowedDirectPlane*Count+i];
+            const auto &direct = through[ShadowedDirectPlane*Count+i];
+            Require(Error({open.R,open.G,open.B},reflection ? V{} : V{6,3,1.5}*(4.0/9.0)) < 1e-6 &&
+                direct.R == 0 && direct.G == 0 && direct.B == 0,
+                "The far glass boundary must intercept the first interface's connection to the emitter.");
+            const auto &bounce = through[i];
+            if (bounce.R > 0) ++emerged;
+            Require(Error({bounce.R,bounce.G,bounce.B},bounce.R > 0 ? V{6,3,1.5} : V{}) < 1e-6,
+                "The entry and exit radiance factors must cancel across the clear slab.");
+        }
+        Require(std::abs(double(reflected)/Count-fresnel) < 0.008 &&
+            std::abs(double(emerged)/Count-(1-fresnel)*(1-fresnel)) < 0.008,
+            "Dielectric reflection and two-interface transmission frequencies disagree with Fresnel.");
+
+        for (size_t i=0; i<Count; ++i) cuda.Host[i]={{0,0,1,1},0,0,-1,3,0,0,0,1};
+        Upload(cuda);
+        const IndirectSettings inside={0.8f,0,0.4f,217,0,0,0,1,1};
+        pass.LaunchIndirect(cuda.Input,shadow,inside);
+        CheckCuda(cuStreamSynchronize(cuda.Stream),"cuStreamSynchronize(total internal reflection)");
+        CheckCuda(cuMemcpyDtoH(debug.data(),pass.GetDeviceIndirectDebug(),Count*sizeof(IndirectSampleDebug)),
+            "cuMemcpyDtoH(total internal reflection)");
+        for (const auto &sample : debug)
+        {
+            Require(sample.SampleValid && sample.Pdf == 1 && sample.Ray.OriginZ < 1 &&
+                sample.Hit.Valid && !sample.Hit.FrontFace && std::abs(sample.Hit.PositionZ+1.0f) < 1e-6 &&
+                Error({sample.Ray.DirectionX,sample.Ray.DirectionY,sample.Ray.DirectionZ},{-0.8,0,-0.6}) < 1e-6 &&
+                Error({sample.WeightR,sample.WeightG,sample.WeightB},{1,1,1}) < 1e-6,
+                "Total internal reflection must remain inside the slab with unit weight and probability.");
+        }
+        std::cout<<"PASS: Snell direction, Fresnel mass and frequency, radiance through a closed glass slab, and total internal reflection.\n";
     }
 
     double PanelIntegral(V position, unsigned int steps)
@@ -345,7 +510,7 @@ namespace
         for (size_t i=0; i<Count; ++i)
         {
             const auto probe=i%std::size(probes);
-            const auto &d=direct[AdditionalDirectPlane*Count+i], &u=direct[AdditionalUnshadowedPlane*Count+i];
+            const auto &d=direct[ShadowedDirectPlane*Count+i], &u=direct[UnshadowedDirectPlane*Count+i];
             Require(d.Valid==(probe!=5 ? 1u : 0u) && u.Valid==d.Valid && direct[i].R==0 && direct[i].G==0 && direct[i].B==0,
                 "Direct light changed validity or produced zero-bounce indirect light.");
             if (probe==0)
@@ -365,6 +530,35 @@ namespace
         std::cout<<"PASS: point inverse-square falloff, finite shadow bounds, mixed lights, one-sided panel and partial shadows. "
             <<"Panel mean "<<panelSum/panelCount<<" vs quadrature "<<panelReference<<".\n";
 
+        for (size_t i=0; i<Count; ++i)
+        {
+            auto &surface = cuda.Host[i];
+            if (!surface.Position.Valid) continue;
+            surface.ObjectKey = 2; // Front of scene object 0, with unit reflectance in the GPU table.
+            surface.AlbedoR = surface.AlbedoG = surface.AlbedoB = 0;
+        }
+        Upload(cuda);
+        pass.LaunchIndirect(cuda.Input,shadow,settings);
+        const auto tableDirect = Read(cuda,pass);
+        Require(std::memcmp(direct.data(),tableDirect.data(),direct.size()*sizeof(IndirectLighting))==0,
+            "Tagged raster surface must use the scene material instead of the diagnostic albedo.");
+        std::cout<<"PASS: raster object keys select the shared GPU material table.\n";
+
+        settings.IrradianceR = float(Pi)*0.5f;
+        pass.LaunchIndirect(cuda.Input,shadow,settings);
+        const auto withDirectional = Read(cuda,pass);
+        for (size_t i=0; i<Count; ++i)
+        {
+            const auto index = UnshadowedDirectPlane*Count+i;
+            const float expected = cuda.Host[i].Position.Valid && cuda.Host[i].NormalY > 0 ? 0.5f : 0;
+            Require(std::abs(withDirectional[index].R-tableDirect[index].R-expected) < 1e-6,
+                "Mixed lighting must add directional radiance to the unshadowed plane.");
+        }
+        Require(std::memcmp(withDirectional.data()+ShadowedDirectPlane*Count,tableDirect.data()+ShadowedDirectPlane*Count,
+            Count*sizeof(IndirectLighting)) == 0,"The existing shadow ray must occlude primary directional radiance.");
+        std::cout<<"PASS: directional direct light is combined with the other lights using the primary shadow result.\n";
+        settings.IrradianceR = 0;
+
         for (size_t i=0; i<Count; ++i) cuda.Host[i]=probes[0];
         Upload(cuda);
         settings.SamplesPerPixel=1; settings.MaxBounces=1;
@@ -378,7 +572,7 @@ namespace
         {
             // From the central probe, a single unweighted panel sample contributes
             // between 4/(3*pi) at a corner and 3/pi at the center.
-            const auto &primary = indirect[AdditionalDirectPlane*Count+i];
+            const auto &primary = indirect[ShadowedDirectPlane*Count+i];
             weightedLightSample |= primary.G < 4/(3*Pi)-1e-5;
             bsdfConnection |= primary.G > 3/Pi+1e-5;
             const auto &hit=debug[i].Hit;
@@ -412,6 +606,8 @@ int main(int argc,char **argv)
             csv<<"seed,pixel,hit,object,visibility,r,g,b,cpu_r,cpu_g,cpu_b\n"; }
         DefaultScene(dx.GetDevice(),cuda,csv ? &csv:nullptr); AnalyticPlane(dx.GetDevice(),cuda);
         AnalyticTwoBounces(dx.GetDevice(),cuda);
+        AnalyticMirror(dx.GetDevice(),cuda);
+        AnalyticDielectric(dx.GetDevice(),cuda);
         AnalyticAdditionalLights(dx.GetDevice(),cuda);
         if (csv) { csv.flush(); Require(bool(csv),"Cannot flush indirect samples."); }
         std::cout<<"PASS: diffuse transport through two bounces, material weights, secondary shadows, miss/black/zero-light, seeds and SPP normalization.\n";

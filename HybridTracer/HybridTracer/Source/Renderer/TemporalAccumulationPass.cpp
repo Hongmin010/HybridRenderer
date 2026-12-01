@@ -55,7 +55,7 @@ TemporalAccumulationPass::~TemporalAccumulationPass()
 void TemporalAccumulationPass::Initialize(CUcontext context,CUstream stream,unsigned int width,unsigned int height,
     unsigned int planes)
 {
-    if (mContext || !context || !stream || !width || !height || (planes!=1 && planes!=AdditionalLightingPlanes) ||
+    if (mContext || !context || !stream || !width || !height || !planes || planes > MixedLightingPlanes ||
         size_t(width)*height>std::numeric_limits<unsigned int>::max()/planes)
         throw std::runtime_error("Temporal accumulation needs fresh ownership, live CUDA context/stream and supported dimensions.");
     mContext=context; mStream=stream; mPixels=width*height; mPlanes=planes;

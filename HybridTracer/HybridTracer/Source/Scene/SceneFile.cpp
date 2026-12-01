@@ -1,5 +1,6 @@
 #include "SceneFile.h"
 #include "Camera.h"
+#include "ObjMesh.h"
 #include <Windows.h>
 #include <shlwapi.h>
 #include <xmllite.h>
@@ -10,6 +11,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 using DirectX::XMFLOAT3;
@@ -94,6 +96,30 @@ namespace
             throw std::runtime_error("Unexpected attribute '" + Label(fields.begin()->first.c_str()) + "'.");
     }
 
+    void ValidateIor(HybridBSDF::InterfaceIor ior)
+    {
+        if (!(ior.Interior > 0) || !(ior.Exterior > 0))
+            throw std::runtime_error("Dielectric indices of refraction must be positive.");
+        const float ratio = ior.Interior/ior.Exterior;
+        const float inverse = ior.Exterior/ior.Interior;
+        if (!std::isfinite(ratio*ratio) || !std::isfinite(inverse*inverse))
+            throw std::runtime_error("Dielectric index ratio is outside the supported numeric range.");
+    }
+
+    void ValidateConductor(const HybridBSDF::ConductorParameters &metal)
+    {
+        const float alphaSquared = metal.Alpha*metal.Alpha;
+        if (!(metal.Alpha > 0) || !std::isfinite(alphaSquared) || !std::isfinite(1.0f/alphaSquared))
+            throw std::runtime_error("Beckmann alpha must be positive and within the supported numeric range.");
+        const auto valid = [](float eta,float k)
+        {
+            const float norm = eta*eta+k*k;
+            return eta >= 0 && k >= 0 && norm > 0 && std::isfinite(norm);
+        };
+        if (!valid(metal.Eta.X,metal.K.X) || !valid(metal.Eta.Y,metal.K.Y) || !valid(metal.Eta.Z,metal.K.Z))
+            throw std::runtime_error("Each rough conductor eta/k pair must be nonnegative with a positive finite squared norm.");
+    }
+
     SceneObjectDescription ReadObject(const std::wstring &name, Attributes fields)
     {
         if (name != L"cube" && name != L"plane")
@@ -103,6 +129,27 @@ namespace
         object.Rotation = Vector(fields,L"rotation",object.Rotation);
         object.Scale = Vector(fields,L"scale",object.Scale);
         object.Albedo = Vector(fields,L"albedo",object.Albedo);
+        if (auto bsdf = fields.extract(L"bsdf"); !bsdf.empty())
+        {
+            if (bsdf.mapped() == L"mirror") object.BsdfModel = HybridBSDF::Model::Mirror;
+            else if (bsdf.mapped() == L"dielectric") object.BsdfModel = HybridBSDF::Model::Dielectric;
+            else if (bsdf.mapped() == L"roughconductor") object.BsdfModel = HybridBSDF::Model::RoughConductor;
+            else if (bsdf.mapped() != L"diffuse") throw std::runtime_error("Unknown object bsdf.");
+        }
+        if (object.BsdfModel == HybridBSDF::Model::Dielectric)
+        {
+            if (fields.count(L"int_ior")) object.Ior.Interior = Strength(fields,L"int_ior");
+            if (fields.count(L"ext_ior")) object.Ior.Exterior = Strength(fields,L"ext_ior");
+            ValidateIor(object.Ior);
+        }
+        if (object.BsdfModel == HybridBSDF::Model::RoughConductor)
+        {
+            const auto eta = Vector(fields,L"eta"), k = Vector(fields,L"k");
+            object.Conductor.Eta = {eta.x,eta.y,eta.z};
+            object.Conductor.K = {k.x,k.y,k.z};
+            if (fields.count(L"alpha")) object.Conductor.Alpha = Strength(fields,L"alpha");
+            ValidateConductor(object.Conductor);
+        }
         const auto &scale = object.Scale;
         const auto &albedo = object.Albedo;
         if (scale.x <= 0 || scale.y <= 0 || scale.z <= 0)
@@ -242,30 +289,87 @@ namespace
         return value;
     }
 
+    const std::wstring &ParameterValue(const Element &parameter, const Attributes &defaults)
+    {
+        const auto &value = Attribute(parameter,L"value");
+        if (value.empty() || value.front() != L'$') return value;
+        const auto found = defaults.find(value.substr(1));
+        if (found == defaults.end())
+            throw std::runtime_error("Unknown Mitsuba default '" + Label(value.c_str()) + "'.");
+        return found->second;
+    }
+
+    bool BooleanParameter(const Element &element, const wchar_t *name, const Attributes &defaults, bool fallback)
+    {
+        const auto *parameter = Child(element,L"boolean",name);
+        if (!parameter) return fallback;
+        const auto &value = ParameterValue(*parameter,defaults);
+        if (value == L"true") return true;
+        if (value == L"false") return false;
+        throw std::runtime_error("Invalid Mitsuba boolean '" + Label(name) + "'.");
+    }
+
+    using ObjKey = std::tuple<std::filesystem::path,bool,bool>;
+
+    std::size_t MitsubaObj(const Element &shape, const Attributes &defaults, const std::filesystem::path &directory,
+        std::map<ObjKey,std::size_t> &meshIndices, std::vector<MeshDescription> &meshes)
+    {
+        const auto &file = ParameterValue(RequiredChild(shape,L"string",L"filename"),defaults);
+        if (file.empty()) throw std::runtime_error("Mitsuba OBJ filename is empty.");
+        const auto path = (directory / file).lexically_normal();
+        const bool faceNormals = BooleanParameter(shape,L"face_normals",defaults,false);
+        const bool flipTexCoords = BooleanParameter(shape,L"flip_tex_coords",defaults,true);
+        const ObjKey key = {path,faceNormals,flipTexCoords};
+        if (const auto found = meshIndices.find(key); found != meshIndices.end()) return found->second;
+        const auto index = meshes.size();
+        try
+        {
+            meshes.push_back(ReadObjMesh(path,faceNormals,flipTexCoords));
+        }
+        catch (const std::runtime_error &error)
+        {
+            throw std::runtime_error(path.u8string() + ": " + error.what());
+        }
+        meshIndices.emplace(key,index);
+        return index;
+    }
+
     SceneObjectDescription MitsubaShape(const Element &shape, const std::map<std::wstring,Material> &materials,
         std::vector<SceneLight> &lights)
     {
         const auto &type = Attribute(shape,L"type");
-        if (type != L"cube" && type != L"rectangle")
-            throw std::runtime_error("Supported Mitsuba shapes are cube and rectangle.");
+        const bool obj = type == L"obj";
+        if (!obj && type != L"cube" && type != L"rectangle")
+            throw std::runtime_error("Supported Mitsuba shapes are cube, rectangle, and obj.");
         for (const auto &child : shape.Children)
-            if (child.Tag != L"transform" && child.Tag != L"ref" && child.Tag != L"emitter")
-                throw std::runtime_error("Expected a Mitsuba transform, material reference, or emitter.");
+        {
+            if (child.Tag == L"transform" || child.Tag == L"ref" || child.Tag == L"emitter") continue;
+            if (obj && child.Tag == L"string" && Attribute(child,L"name") == L"filename") continue;
+            if (obj && child.Tag == L"boolean")
+            {
+                const auto &name = Attribute(child,L"name");
+                if (name == L"face_normals" || name == L"flip_tex_coords") continue;
+            }
+            throw std::runtime_error("Unsupported property on Mitsuba shape '" + Label(type.c_str()) + "'.");
+        }
         const auto material = materials.find(Attribute(RequiredChild(shape,L"ref"),L"id"));
         if (material == materials.end()) throw std::runtime_error("Unknown Mitsuba material ID.");
-        const bool cube = type == L"cube";
-        SceneObjectDescription result{cube ? SceneShape::Cube : SceneShape::Plane};
+        const bool rectangle = type == L"rectangle";
+        SceneObjectDescription result{obj ? SceneShape::Mesh : rectangle ? SceneShape::Plane : SceneShape::Cube};
         result.Albedo = material->second.Albedo;
         result.TwoSided = material->second.TwoSided;
+        result.BsdfModel = material->second.BsdfModel;
+        result.Ior = material->second.Ior;
+        result.Conductor = material->second.Conductor;
         // Our square lies in XZ with +Y normal. Change both local and world handedness
         // so triangle winding and inverse-transformed normals still agree.
-        const XMMATRIX local = cube ? ReflectZ() : XMMATRIX(1,0,0,0, 0,0,1,0, 0,1,0,0, 0,0,0,1);
+        const XMMATRIX local = rectangle ? XMMATRIX(1,0,0,0, 0,0,1,0, 0,1,0,0, 0,0,0,1) : ReflectZ();
         const XMMATRIX world = local*ReadMitsubaTransform(shape)*ReflectZ();
         result.World.emplace();
         XMStoreFloat4x4(&*result.World,world);
         if (const auto *emitter = Child(shape,L"emitter"))
         {
-            if (cube || Attribute(*emitter,L"type") != L"area")
+            if (!rectangle || Attribute(*emitter,L"type") != L"area")
                 throw std::runtime_error("Mitsuba emitters must be rectangular area lights.");
             const auto rgb = Numbers<3>(Attribute(RequiredChild(*emitter,L"rgb",L"radiance"),L"value"));
             if (std::any_of(rgb.begin(),rgb.end(),[](float value) { return value < 0; }))
@@ -283,11 +387,68 @@ namespace
         Material material;
         material.TwoSided = Attribute(bsdf,L"type") == L"twosided";
         const auto &base = material.TwoSided ? RequiredChild(bsdf,L"bsdf") : bsdf;
-        if (Attribute(base,L"type") != L"diffuse" || base.Children.size() != 1)
-            throw std::runtime_error("Supported Mitsuba materials are constant RGB diffuse and twosided diffuse.");
-        const auto rgb = Numbers<3>(Attribute(RequiredChild(base,L"rgb",L"reflectance"),L"value"));
+        const auto &kind = Attribute(base,L"type");
+        std::array<float,3> rgb{1,1,1};
+        if (kind == L"diffuse" && base.Children.size() == 1)
+        {
+            rgb = Numbers<3>(Attribute(RequiredChild(base,L"rgb",L"reflectance"),L"value"));
+        }
+        else if (kind == L"conductor")
+        {
+            const auto *profile = Child(base,L"string",L"material");
+            const auto *color = Child(base,L"rgb",L"specular_reflectance");
+            const auto *scalar = Child(base,L"float",L"specular_reflectance");
+            const size_t supported = size_t(profile != nullptr) + size_t(color != nullptr) + size_t(scalar != nullptr);
+            if ((profile && Attribute(*profile,L"value") != L"none") || (color && scalar) ||
+                base.Children.size() != supported || (material.TwoSided && bsdf.Children.size() != 1))
+                throw std::runtime_error("Mitsuba ideal mirrors support conductor material='none' with optional constant specular_reflectance.");
+            material.BsdfModel = HybridBSDF::Model::Mirror;
+            if (color) rgb = Numbers<3>(Attribute(*color,L"value"));
+            if (scalar) rgb.fill(Numbers<1>(Attribute(*scalar,L"value"))[0]);
+        }
+        else if (kind == L"dielectric")
+        {
+            const auto *interior = Child(base,L"float",L"int_ior");
+            const auto *exterior = Child(base,L"float",L"ext_ior");
+            const auto *color = Child(base,L"rgb",L"specular_transmittance");
+            const auto *scalar = Child(base,L"float",L"specular_transmittance");
+            const size_t supported = size_t(interior != nullptr) + size_t(exterior != nullptr) +
+                size_t(color != nullptr) + size_t(scalar != nullptr);
+            if (material.TwoSided || (color && scalar) || base.Children.size() != supported)
+                throw std::runtime_error("Mitsuba dielectric supports numeric int_ior/ext_ior and optional constant specular_transmittance.");
+            material.BsdfModel = HybridBSDF::Model::Dielectric;
+            material.Ior = {1.5046f,1.000277f};
+            if (interior) material.Ior.Interior = Numbers<1>(Attribute(*interior,L"value"))[0];
+            if (exterior) material.Ior.Exterior = Numbers<1>(Attribute(*exterior,L"value"))[0];
+            ValidateIor(material.Ior);
+            if (color) rgb = Numbers<3>(Attribute(*color,L"value"));
+            if (scalar) rgb.fill(Numbers<1>(Attribute(*scalar,L"value"))[0]);
+        }
+        else if (kind == L"roughconductor")
+        {
+            const auto *distribution = Child(base,L"string",L"distribution");
+            const auto *alpha = Child(base,L"float",L"alpha");
+            const auto *color = Child(base,L"rgb",L"specular_reflectance");
+            const auto *scalar = Child(base,L"float",L"specular_reflectance");
+            const size_t supported = 2 + size_t(distribution != nullptr) + size_t(alpha != nullptr) +
+                size_t(color != nullptr) + size_t(scalar != nullptr);
+            if ((distribution && Attribute(*distribution,L"value") != L"beckmann") || (color && scalar) ||
+                base.Children.size() != supported || (material.TwoSided && bsdf.Children.size() != 1))
+                throw std::runtime_error("Mitsuba roughconductor supports isotropic Beckmann, RGB eta/k and constant specular_reflectance.");
+            const auto eta = Numbers<3>(Attribute(RequiredChild(base,L"rgb",L"eta"),L"value"));
+            const auto k = Numbers<3>(Attribute(RequiredChild(base,L"rgb",L"k"),L"value"));
+            material.BsdfModel = HybridBSDF::Model::RoughConductor;
+            material.Conductor.Eta = {eta[0],eta[1],eta[2]};
+            material.Conductor.K = {k[0],k[1],k[2]};
+            if (alpha) material.Conductor.Alpha = Numbers<1>(Attribute(*alpha,L"value"))[0];
+            ValidateConductor(material.Conductor);
+            if (color) rgb = Numbers<3>(Attribute(*color,L"value"));
+            if (scalar) rgb.fill(Numbers<1>(Attribute(*scalar,L"value"))[0]);
+        }
+        else
+            throw std::runtime_error("Supported Mitsuba materials are constant RGB diffuse, ideal mirror, smooth dielectric and Beckmann roughconductor.");
         if (std::any_of(rgb.begin(),rgb.end(),[](float value) { return value < 0 || value > 1; }))
-            throw std::runtime_error("Mitsuba diffuse reflectance must be in [0, 1].");
+            throw std::runtime_error("Mitsuba reflectance must be in [0, 1].");
         material.Albedo = {rgb[0],rgb[1],rgb[2]};
         return material;
     }
@@ -299,9 +460,7 @@ namespace
         const auto &film = RequiredChild(sensor,L"film");
         const auto extent = [&](const wchar_t *name)
         {
-            const auto &text = Attribute(RequiredChild(film,L"integer",name),L"value");
-            const auto entry = !text.empty() && text[0] == L'$' ? defaults.find(text.substr(1)) : defaults.end();
-            const auto size = Numbers<1>(entry == defaults.end() ? text : entry->second)[0];
+            const auto size = Numbers<1>(ParameterValue(RequiredChild(film,L"integer",name),defaults))[0];
             if (size < 1 || size > 4096 || std::floor(size) != size)
                 throw std::runtime_error("Mitsuba film dimensions must be integers in 1..4096.");
             return static_cast<unsigned int>(size);
@@ -323,7 +482,7 @@ namespace
             XMConvertToRadians(degrees),nearClip,farClip,axisName == L"x",extent(L"width"),extent(L"height")};
     }
 
-    SceneDescription ReadMitsuba(IXmlReader &reader, Attributes fields)
+    SceneDescription ReadMitsuba(IXmlReader &reader, Attributes fields, const std::filesystem::path &directory)
     {
         if (fields.at(L"version").rfind(L"3.",0) != 0)
             throw std::runtime_error("Expected a Mitsuba 3 scene version.");
@@ -348,13 +507,20 @@ namespace
         }
         SceneDescription scene;
         scene.Camera = MitsubaCamera(RequiredChild(document,L"sensor"),defaults);
+        std::map<ObjKey,std::size_t> meshIndices;
         for (const auto &element : document.Children)
-            if (element.Tag == L"shape") scene.Objects.push_back(MitsubaShape(element,materials,scene.Lights));
+        {
+            if (element.Tag != L"shape") continue;
+            auto object = MitsubaShape(element,materials,scene.Lights);
+            if (object.Shape == SceneShape::Mesh)
+                object.GeometryIndex = MitsubaObj(element,defaults,directory,meshIndices,scene.Meshes);
+            scene.Objects.push_back(object);
+        }
         if (scene.Objects.empty()) throw std::runtime_error("A Mitsuba scene needs at least one shape.");
         return scene;
     }
 
-    SceneDescription ReadElements(IXmlReader &reader)
+    SceneDescription ReadElements(IXmlReader &reader, const std::filesystem::path &directory)
     {
         enum class Section { Objects, Lights };
         Section section = Section::Objects;
@@ -374,7 +540,7 @@ namespace
             auto fields = ReadAttributes(reader);
             if (depth == 0 && name == L"scene" && !std::exchange(hasScene,true))
             {
-                if (fields.count(L"version")) return ReadMitsuba(reader,std::move(fields));
+                if (fields.count(L"version")) return ReadMitsuba(reader,std::move(fields),directory);
                 CheckAttributes(fields);
             }
             else if (depth == 1 && name == L"objects" && !std::exchange(hasObjects,true))
@@ -422,7 +588,7 @@ void SceneCamera::Apply(::Camera &camera, unsigned int width, unsigned int heigh
 
 void SceneDescription::Apply(Scene &scene, ID3D12Device *device) const
 {
-    scene.Initialize(device,Objects);
+    scene.Initialize(device,Objects,Meshes);
     scene.SetLights(Lights);
 }
 
@@ -437,7 +603,7 @@ SceneDescription ReadSceneFile(const std::filesystem::path &path)
         Check(CreateXmlReader(IID_PPV_ARGS(&reader),nullptr),"Cannot initialize the XML reader.");
         Check(reader->SetProperty(XmlReaderProperty_DtdProcessing,DtdProcessing_Prohibit),"Cannot configure the XML reader.");
         Check(reader->SetInput(file.Get()),"Cannot read the scene file.");
-        return ReadElements(*reader.Get());
+        return ReadElements(*reader.Get(),path.parent_path());
     }
     catch (const std::exception &error)
     {

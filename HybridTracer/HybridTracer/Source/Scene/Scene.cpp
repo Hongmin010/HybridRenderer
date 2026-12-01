@@ -28,7 +28,8 @@ void Scene::Initialize(ID3D12Device *device)
     });
 }
 
-void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescription> &objects)
+void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescription> &objects,
+    const std::vector<MeshDescription> &meshes)
 {
     if (objects.empty() || !mObjects.empty())
         throw std::runtime_error("Scene initialization needs a fresh scene with at least one object.");
@@ -124,7 +125,7 @@ void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescri
             {{+1.0f, -1.0f, +1.0f},
              {0.0f, -1.0f, 0.0f}}};
 
-    std::vector<std::uint16_t> cubeIndices =
+    std::vector<MeshIndex> cubeIndices =
         {
             0, 1, 2,
             0, 2, 3,
@@ -181,7 +182,7 @@ void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescri
             {{+1.0f, 0.0f, -1.0f},
              {0.0f, 1.0f, 0.0f}}};
 
-    std::vector<std::uint16_t> planeIndices =
+    std::vector<MeshIndex> planeIndices =
         {
             0, 1, 2,
             0, 2, 3};
@@ -200,6 +201,14 @@ void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescri
     mMeshes.push_back(
         std::move(planeMesh));
 
+    const auto importedStart = mMeshes.size();
+    mMeshes.reserve(importedStart + meshes.size());
+    for (const auto &description : meshes)
+    {
+        auto mesh = std::make_unique<Mesh>();
+        mesh->Initialize(device,description.Vertices,description.Indices);
+        mMeshes.push_back(std::move(mesh));
+    }
     mMaterials.reserve(objects.size());
     mObjects.reserve(objects.size());
     for (const auto &description : objects)
@@ -208,6 +217,9 @@ void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescri
         material->Albedo = description.Albedo;
         material->TwoSided = description.TwoSided;
         material->EmitterLight = description.EmitterLight;
+        material->BsdfModel = description.BsdfModel;
+        material->Ior = description.Ior;
+        material->Conductor = description.Conductor;
         Transform transform;
         const auto &position = description.Position;
         const auto &rotation = description.Rotation;
@@ -216,7 +228,10 @@ void Scene::Initialize(ID3D12Device *device, const std::vector<SceneObjectDescri
         transform.SetRotation(rotation.x,rotation.y,rotation.z);
         transform.SetScale(scale.x,scale.y,scale.z);
         if (description.World) transform.SetWorldMatrix(*description.World);
-        mObjects.push_back({description.Shape == SceneShape::Cube ? cube : plane,material.get(),transform});
+        Mesh *mesh = description.Shape == SceneShape::Cube ? cube : plane;
+        if (description.Shape == SceneShape::Mesh)
+            mesh = mMeshes.at(importedStart + description.GeometryIndex).get();
+        mObjects.push_back({mesh,material.get(),transform});
         mMaterials.push_back(std::move(material));
     }
 }

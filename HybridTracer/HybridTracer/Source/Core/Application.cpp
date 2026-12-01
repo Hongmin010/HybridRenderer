@@ -95,7 +95,8 @@ int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned i
         L"HybridTracer | 6: Primary direct unshadowed + indirect",
         L"HybridTracer | 7: Direct only",L"HybridTracer | 8: Indirect only"};
 #else
-    mRasterPass.Initialize(mDX12.GetDevice(),mDX12.GetBackBufferFormat(),width,height,FrameCount);
+    mRasterPass.Initialize(mDX12.GetDevice(),mDX12.GetBackBufferFormat(),width,height,FrameCount,
+        mScene.GetObjects().size());
     mDebugPass.Initialize(mDX12.GetDevice(),mDX12.GetBackBufferFormat(),mRasterPass.GetAlbedoBuffer(),
         mRasterPass.GetNormalBuffer(),mRasterPass.GetRasterDepthBuffer());
     const wchar_t *titles[] = {L"HybridTracer | 1: Shaded",L"HybridTracer | 2: Albedo",

@@ -11,6 +11,15 @@ struct Vertex
 {
     DirectX::XMFLOAT3 Position;
     DirectX::XMFLOAT3 Normal;
+    DirectX::XMFLOAT2 TexCoord = {};
+};
+
+using MeshIndex = std::uint32_t;
+
+struct MeshDescription
+{
+    std::vector<Vertex> Vertices;
+    std::vector<MeshIndex> Indices;
 };
 
 class Mesh
@@ -19,7 +28,7 @@ public:
     void Initialize(
         ID3D12Device *device,
         const std::vector<Vertex> &vertices,
-        const std::vector<std::uint16_t> &indices);
+        const std::vector<MeshIndex> &indices);
 
     const D3D12_VERTEX_BUFFER_VIEW &
     GetVertexBufferView() const
@@ -40,11 +49,11 @@ public:
 
     // Retain original geometry for CPU validation and later OptiX geometry upload.
     const std::vector<Vertex> &GetVertices() const { return mVertices; }
-    const std::vector<std::uint16_t> &GetIndices() const { return mIndices; }
+    const std::vector<MeshIndex> &GetIndices() const { return mIndices; }
 
 private:
     std::vector<Vertex> mVertices;
-    std::vector<std::uint16_t> mIndices;
+    std::vector<MeshIndex> mIndices;
 
     Microsoft::WRL::ComPtr<ID3D12Resource>
         mVertexBuffer;

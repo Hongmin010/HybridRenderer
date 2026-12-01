@@ -171,8 +171,9 @@ void OptixSceneGAS::Build(const Scene &scene)
         geometry.ObjectIndex = static_cast<unsigned int>(objectIndex);
         geometry.VertexCount = static_cast<unsigned int>(vertices.size());
         geometry.TriangleCount = static_cast<unsigned int>(triangles.size());
-        geometry.AlbedoR = albedo.x; geometry.AlbedoG = albedo.y; geometry.AlbedoB = albedo.z;
-        geometry.TwoSided = object.MaterialData->TwoSided;
+        geometry.Material = {{{albedo.x,albedo.y,albedo.z},object.MaterialData->BsdfModel,
+            object.MaterialData->Ior,object.MaterialData->Conductor},
+            object.MaterialData->IsTwoSided() ? 1u : 0u,object.MaterialData->EmitterLight};
         const size_t vertexBytes = vertices.size()*sizeof(GasVertex);
         const size_t indexBytes = triangles.size()*sizeof(GasTriangle);
         CheckCuda(cuMemAlloc(&geometry.Vertices, vertexBytes), "cuMemAlloc(GAS vertices)");

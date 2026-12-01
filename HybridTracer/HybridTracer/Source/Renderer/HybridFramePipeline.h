@@ -26,8 +26,9 @@ public:
     void EnqueueTrace(const Camera &camera, const DirectionalLight &light, unsigned int samplesPerPixel = 4,
         unsigned int seed = 0, unsigned int maxIndirectBounces = DefaultIndirectBounces);
     // Submit this list AFTER EnqueueTrace inserted DX12 waits for both output copies.
+    // A second composite of that frame can reuse the raster outputs in their restored state.
     void RecordComposite(ID3D12GraphicsCommandList *list, D3D12_CPU_DESCRIPTOR_HANDLE output,
-        HybridView view = HybridView::Lit, float exposure = 1.0f);
+        HybridView view = HybridView::Lit, float exposure = 1.0f, bool reuseRasterOutputs = false);
     void WaitForIdle();
     // Collect only after an existing GPU completion wait (RecordRaster does this automatically).
     void CollectTimings() { mProfiler.Collect(); }

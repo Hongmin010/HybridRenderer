@@ -1,10 +1,24 @@
 #pragma once
-#include "DiffuseBSDF.cuh"
+#include "BSDF.cuh"
 
 namespace HybridIndirect
 {
     using HybridBSDF::Vector3;
-    using HybridBSDF::DiffuseSample;
+    using HybridBSDF::SampleResult;
+
+    __device__ __forceinline__ bool HasDirectionalIrradiance()
+    {
+        const auto &light = params.Indirect;
+        return light.IrradianceR > 0 || light.IrradianceG > 0 || light.IrradianceB > 0;
+    }
+
+    __device__ __forceinline__ TraceMaterial PrimaryMaterial(const SurfaceInput &surface)
+    {
+        const auto objectId = SurfaceObjectId(surface.ObjectKey);
+        if (objectId && objectId <= params.MaterialCount) return params.Materials[objectId-1];
+        // Standalone surface probes supply diffuse inputs without a raster object.
+        return {{{surface.AlbedoR,surface.AlbedoG,surface.AlbedoB},HybridBSDF::Model::Diffuse},0,0};
+    }
 
     // Integer avalanche mixer; distinct counter dimensions, 24-bit [0,1) conversion.
     __device__ __forceinline__ unsigned int Mix(unsigned int x)
@@ -91,18 +105,19 @@ namespace HybridIndirect
         return VisibleFrom(origin,direction,settings.TMin,tMax);
     }
 
-    __device__ __forceinline__ DiffuseSample SampleVertex(unsigned int pixel, unsigned int sample,
-        unsigned int vertex, Vector3 albedo, Vector3 normal, Vector3 outgoing)
+    __device__ __forceinline__ SampleResult SampleVertex(unsigned int pixel, unsigned int sample,
+        unsigned int vertex, const HybridBSDF::Parameters &bsdf, Vector3 normal, Vector3 outgoing, bool frontFace)
     {
         const auto counter = sample+vertex*MaxIndirectSamples;
-        return HybridBSDF::SampleDiffuse(albedo,normal,outgoing,Uniform(pixel,counter,0),Uniform(pixel,counter,1));
+        return HybridBSDF::Sample(bsdf,normal,outgoing,Uniform(pixel,counter,0),Uniform(pixel,counter,1),frontFace);
     }
 
     __device__ __forceinline__ LightContribution SampleLight(unsigned int pixel, unsigned int sample,
         unsigned int vertex, unsigned int lightIndex, Vector3 position, Vector3 ng, Vector3 ns,
-        Vector3 wo, Vector3 albedo)
+        Vector3 wo, const HybridBSDF::Parameters &bsdf)
     {
         using namespace HybridBSDF;
+        if (!HasContinuousLobes(bsdf)) return {};
         const auto &light = params.AdditionalLights[lightIndex];
         Vector3 direction = ReadVector(light.PositionOrDirection);
         Vector3 target = direction;
@@ -123,26 +138,28 @@ namespace HybridIndirect
             {
                 const float inversePdf = InverseRectanglePdf(light,distanceSquared,direction);
                 if (!(inversePdf > 0) || !isfinite(inversePdf)) return {};
-                weight = inversePdf*PowerWeight(1.0f,PdfDiffuse(ns,direction,wo)*inversePdf);
+                weight = inversePdf*PowerWeight(1.0f,Pdf(bsdf,ns,direction,wo)*inversePdf);
             }
             else weight = 1.0f/distanceSquared;
         }
         const float cosine = Dot(ns,direction);
         if (cosine <= 0 || Dot(ng,direction) <= 0 || !(weight > 0) || !isfinite(weight)) return {};
-        const float factor = InvPi*cosine*weight;
-        const Vector3 unoccluded = {albedo.X*light.Emission[0]*factor,
-            albedo.Y*light.Emission[1]*factor,albedo.Z*light.Emission[2]*factor};
+        const auto f = Eval(bsdf,ns,direction,wo);
+        const float factor = cosine*weight;
+        const Vector3 unoccluded = {f.X*light.Emission[0]*factor,
+            f.Y*light.Emission[1]*factor,f.Z*light.Emission[2]*factor};
         if (unoccluded.X == 0 && unoccluded.Y == 0 && unoccluded.Z == 0) return {};
         return {unoccluded,LightVisible(light.Kind,position,ng,direction,target)};
     }
 
     __device__ __forceinline__ LightContribution ConnectBsdfToRectangle(const TraceLight &light,
-        Vector3 position, Vector3 ng, const DiffuseSample &sample)
+        Vector3 position, Vector3 ng, const SampleResult &sample)
     {
         using namespace HybridBSDF;
         const Vector3 direction = sample.Direction;
+        const auto sideNormal = sample.Event == ScatterEvent::Transmission ? Scale(ng,-1) : ng;
         const float lightCosine = -Dot(ReadVector(light.Normal),direction);
-        if (!sample.Valid || lightCosine <= 0 || Dot(ng,direction) <= 0) return {};
+        if (sample.Measure == SampleMeasure::Invalid || lightCosine <= 0 || Dot(sideNormal,direction) <= 0) return {};
 
         // Native XML rectangles can be virtual. Intersect the emitter footprint
         // analytically for both kinds, then use the same visibility test as NEE.
@@ -156,14 +173,18 @@ namespace HybridIndirect
         const auto u = ReadVector(light.HalfU), v = ReadVector(light.HalfV);
         if (fabsf(Dot(offset,u)) > Dot(u,u) || fabsf(Dot(offset,v)) > Dot(v,v)) return {};
 
-        const float inversePdf = InverseRectanglePdf(light,distanceSquared,direction);
-        if (!(inversePdf > 0) || !isfinite(inversePdf)) return {};
-        const float weight = PowerWeight(sample.Pdf*inversePdf,1.0f);
+        float weight = 1.0f;
+        if (sample.Measure == SampleMeasure::SolidAngle)
+        {
+            const float inversePdf = InverseRectanglePdf(light,distanceSquared,direction);
+            if (!(inversePdf > 0) || !isfinite(inversePdf)) return {};
+            weight = PowerWeight(sample.Pdf*inversePdf,1.0f);
+        }
         const Vector3 unoccluded = {sample.Weight.X*light.Emission[0]*weight,
             sample.Weight.Y*light.Emission[1]*weight,sample.Weight.Z*light.Emission[2]*weight};
         if (unoccluded.X == 0 && unoccluded.Y == 0 && unoccluded.Z == 0) return {};
         const Vector3 target = {position.X+step.X,position.Y+step.Y,position.Z+step.Z};
-        return {unoccluded,LightVisible(light.Kind,position,ng,direction,target)};
+        return {unoccluded,LightVisible(light.Kind,position,sideNormal,direction,target)};
     }
 
     __device__ __forceinline__ void Accumulate(IndirectLighting &output, Vector3 contribution, Vector3 weight)
@@ -181,7 +202,8 @@ namespace HybridIndirect
         if (value.Visible) Accumulate(direct,value.Unoccluded,weight);
     }
 
-    __device__ __forceinline__ void EvaluateAdditionalDirect(unsigned int pixel, const SurfaceInput &surface)
+    __device__ __forceinline__ void EvaluateDirect(unsigned int pixel, const SurfaceInput &surface,
+        bool directionalVisible)
     {
         using namespace HybridBSDF;
         IndirectLighting direct = {}, unshadowed = {};
@@ -190,35 +212,49 @@ namespace HybridIndirect
             direct.Valid = unshadowed.Valid = 1;
             const Vector3 position = {surface.Position.X,surface.Position.Y,surface.Position.Z};
             const Vector3 normal = {surface.NormalX,surface.NormalY,surface.NormalZ};
-            const Vector3 albedo = {surface.AlbedoR,surface.AlbedoG,surface.AlbedoB};
+            const auto material = PrimaryMaterial(surface);
+            const bool frontFace = (surface.ObjectKey & 1u) == 0;
             const auto wo = Normalize({params.Indirect.CameraX-position.X,
                 params.Indirect.CameraY-position.Y,params.Indirect.CameraZ-position.Z});
             // The first raster hit can see the front side of an emissive rectangle.
-            const auto emitter = static_cast<unsigned int>(roundf((1.0f-surface.AlbedoA)*255.0f));
-            if (emitter && emitter <= params.AdditionalLightCount)
+            const auto emitter = material.EmitterLight;
+            if (emitter && emitter <= params.AdditionalLightCount && frontFace)
             {
                 const auto &radiance = params.AdditionalLights[emitter-1].Emission;
                 direct = unshadowed = {radiance[0],radiance[1],radiance[2],1};
+            }
+            const auto &irradiance = params.Indirect;
+            if (HasDirectionalIrradiance())
+            {
+                const auto &settings = params.Settings;
+                const Vector3 wi = {settings.LightX,settings.LightY,settings.LightZ};
+                const auto f = Eval(material.Bsdf,normal,wi,wo);
+                const float cosine = fmaxf(Dot(normal,wi),0.0f);
+                const Vector3 value = {f.X*irradiance.IrradianceR*cosine,
+                    f.Y*irradiance.IrradianceG*cosine,f.Z*irradiance.IrradianceB*cosine};
+                AccumulateDirect(direct,unshadowed,{value,directionalVisible},1.0f);
             }
             for (unsigned int light = 0; light < params.AdditionalLightCount; ++light)
             {
                 const auto &source = params.AdditionalLights[light];
                 const bool rectangle = source.Kind == TraceLightKind::Rectangle;
-                const auto samples = rectangle ? params.Indirect.SamplesPerPixel : 1u;
+                const auto samples = rectangle && !HasSingleDirection(material.Bsdf) ?
+                    params.Indirect.SamplesPerPixel : 1u;
                 const float scale = 1.0f/samples;
                 for (unsigned int sample = 0; sample < samples; ++sample)
                 {
-                    const auto value = SampleLight(pixel,sample,0,light,position,normal,normal,wo,albedo);
+                    const auto value = SampleLight(pixel,sample,0,light,position,normal,normal,wo,material.Bsdf);
                     AccumulateDirect(direct,unshadowed,value,scale);
                     if (rectangle)
                         AccumulateDirect(direct,unshadowed,ConnectBsdfToRectangle(source,position,normal,
-                            SampleVertex(pixel,sample,0,albedo,normal,wo)),scale);
+                            SampleVertex(pixel,sample,0,material.Bsdf,normal,wo,frontFace)),scale);
                 }
             }
         }
         const auto pixels = params.Width*params.Height;
-        params.IndirectOutput[pixel+AdditionalDirectPlane*pixels] = direct;
-        params.IndirectOutput[pixel+AdditionalUnshadowedPlane*pixels] = unshadowed;
+        params.IndirectOutput[pixel+UnshadowedDirectPlane*pixels] = unshadowed;
+        if (params.AdditionalLightCount)
+            params.IndirectOutput[pixel+ShadowedDirectPlane*pixels] = direct;
     }
 
     __device__ __forceinline__ void Evaluate(unsigned int i, const SurfaceInput &a)
@@ -232,25 +268,29 @@ namespace HybridIndirect
             result.Valid = 1;
             const auto &settings = params.Settings;
             const Vector3 nA = {a.NormalX,a.NormalY,a.NormalZ};
-            const Vector3 rhoA = {a.AlbedoR,a.AlbedoG,a.AlbedoB};
+            const auto primaryBsdf = PrimaryMaterial(a).Bsdf;
             const Vector3 woA = Normalize({params.Indirect.CameraX-a.Position.X,
                 params.Indirect.CameraY-a.Position.Y,params.Indirect.CameraZ-a.Position.Z});
             const Vector3 light = {settings.LightX,settings.LightY,settings.LightZ};
+            const bool sampleDirectional = HasDirectionalIrradiance() || params.IndirectDebug;
             for (unsigned int sampleIndex = 0; sampleIndex < params.Indirect.SamplesPerPixel; ++sampleIndex)
             {
                 debug = {};
                 Vector3 position = {a.Position.X,a.Position.Y,a.Position.Z};
-                Vector3 ng = nA, ns = nA, wo = woA, rho = rhoA;
+                Vector3 ng = nA, ns = nA, wo = woA;
+                auto bsdf = primaryBsdf;
+                bool frontFace = (a.ObjectKey & 1u) == 0;
                 Vector3 throughput = {1,1,1};
                 for (unsigned int bounce = 0; bounce < params.Indirect.MaxBounces; ++bounce)
                 {
-                    const auto sample = SampleVertex(i,sampleIndex,bounce,rho,ns,wo);
-                    if (!sample.Valid) break;
+                    const auto sample = SampleVertex(i,sampleIndex,bounce,bsdf,ns,wo,frontFace);
+                    if (sample.Measure == SampleMeasure::Invalid) break;
                     const auto d = sample.Direction;
-                    if (bounce && Dot(ng,d) <= 0) break;
+                    const auto sideNormal = sample.Event == ScatterEvent::Transmission ? Scale(ng,-1) : ng;
+                    if (Dot(sideNormal,d) <= 0) break;
                     throughput = {throughput.X*sample.Weight.X,throughput.Y*sample.Weight.Y,
                         throughput.Z*sample.Weight.Z};
-                    const float3 origin = Offset(position,ng,settings.NormalOffset);
+                    const float3 origin = Offset(position,sideNormal,settings.NormalOffset);
                     const bool record = bounce == 0 && params.IndirectDebug;
                     if (record)
                     {
@@ -265,19 +305,20 @@ namespace HybridIndirect
                     const SurfaceHit hit = params.QueryHits[i];
                     if (record) debug.Hit = hit;
                     if (!hit.Valid || (!hit.FrontFace && !hit.TwoSided)) break;
+                    frontFace = hit.FrontFace != 0;
                     position = {hit.PositionX,hit.PositionY,hit.PositionZ};
                     ng = {hit.GeometricNormalX,hit.GeometricNormalY,hit.GeometricNormalZ};
-                    if (!hit.FrontFace) ng = Scale(ng,-1);
+                    if (!frontFace) ng = Scale(ng,-1);
                     ns = {hit.ShadingNormalX,hit.ShadingNormalY,hit.ShadingNormalZ};
                     if (Dot(ns,ng) < 0) ns = Scale(ns,-1);
                     wo = Scale(d,-1);
                     if (Dot(ng,wo) <= 0) break;
-                    rho = {hit.AlbedoR,hit.AlbedoG,hit.AlbedoB};
+                    bsdf = params.Materials[hit.ObjectIndex].Bsdf;
 
                     // A surface without a direct contribution can still scatter the path onward.
-                    if (Dot(ng,light) > 0)
+                    if (sampleDirectional && Dot(ng,light) > 0)
                     {
-                        const auto f = EvalDiffuseBRDF(rho,ns,light,wo);
+                        const auto f = Eval(bsdf,ns,light,wo);
                         if (f.X != 0 || f.Y != 0 || f.Z != 0)
                         {
                             const float cosine = fmaxf(Dot(ns,light),0.0f);
@@ -294,13 +335,13 @@ namespace HybridIndirect
                     {
                         for (unsigned int lightIndex = 0; lightIndex < params.AdditionalLightCount; ++lightIndex)
                         {
-                            const auto extra = SampleLight(i,sampleIndex,bounce+1,lightIndex,position,ng,ns,wo,rho);
+                            const auto extra = SampleLight(i,sampleIndex,bounce+1,lightIndex,position,ng,ns,wo,bsdf);
                             if (extra.Visible) Accumulate(result,extra.Unoccluded,throughput);
                             const auto &source = params.AdditionalLights[lightIndex];
                             if (source.Kind == TraceLightKind::Rectangle)
                             {
                                 const auto bsdfHit = ConnectBsdfToRectangle(source,position,ng,
-                                    SampleVertex(i,sampleIndex,bounce+1,rho,ns,wo));
+                                    SampleVertex(i,sampleIndex,bounce+1,bsdf,ns,wo,frontFace));
                                 if (bsdfHit.Visible) Accumulate(result,bsdfHit.Unoccluded,throughput);
                             }
                         }

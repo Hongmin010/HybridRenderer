@@ -47,9 +47,9 @@ namespace
         std::vector<std::string> headerSources = {surface, shared,ReadText(folder/L"OptixSceneData.h"),
             ReadText(folder/L"SurfaceHit.h"),ReadText(folder/L"OptixSurface.cuh"),
             ReadText(folder/L"IndirectLighting.h"),ReadText(folder/L"OptixIndirect.cuh"),
-            ReadText(folder/L"DiffuseBSDFTypes.h"),ReadText(folder/L"DiffuseBSDF.cuh")};
+            ReadText(folder/L"BSDFTypes.h"),ReadText(folder/L"BSDF.cuh")};
         std::vector<std::string> headerNames = {"SurfaceInput.h", "OptixTraceShared.h","OptixSceneData.h","SurfaceHit.h","OptixSurface.cuh",
-            "IndirectLighting.h","OptixIndirect.cuh","DiffuseBSDFTypes.h","DiffuseBSDF.cuh"};
+            "IndirectLighting.h","OptixIndirect.cuh","BSDFTypes.h","BSDF.cuh"};
         // NVRTC 12.0 on Windows cannot open this SDK's Korean path via -I.
         // Read with filesystem's Unicode path support and supply named in-memory headers.
         // SDK files stay external; they are never copied into the project/executable folder.
@@ -106,7 +106,7 @@ namespace
         SceneHitData Data;
     };
     static_assert(offsetof(HitRecord, Data) == OPTIX_SBT_RECORD_HEADER_SIZE);
-    static_assert(sizeof(HitRecord) == 80);
+    static_assert(sizeof(HitRecord) == OPTIX_SBT_RECORD_HEADER_SIZE + sizeof(SceneHitData));
 
     template<class Record> void UploadRecords(CUdeviceptr &output, const Record *records, size_t count)
     {
@@ -122,6 +122,7 @@ OptixTracePass::~OptixTracePass()
     if (mLaunchDone) cuEventDestroy(mLaunchDone);
     if (mHostParams) cuMemFreeHost(mHostParams);
     if (mParams) cuMemFree(mParams);
+    if (mMaterials) cuMemFree(mMaterials);
     if (mOutput) cuMemFree(mOutput);
     if (mIndirect) cuMemFree(mIndirect);
     if (mIndirectHits) cuMemFree(mIndirectHits);
@@ -202,10 +203,11 @@ void OptixTracePass::Initialize(CUcontext context, CUstream stream, const OptixS
     if (mCudaContext || !context || !stream || !gas.GetContext() || !gas.GetHandle() ||
         !width || !height || static_cast<size_t>(width)*height > std::numeric_limits<unsigned int>::max())
         throw std::runtime_error("OptixTracePass needs a new object, live GAS, same CUDA context/stream, and supported dimensions.");
-    if (additionalLights.size() > MaxAdditionalLights || (!enableIndirect && !additionalLights.empty()) ||
-        (!additionalLights.empty() && size_t(width)*height > std::numeric_limits<unsigned int>::max()/AdditionalLightingPlanes))
-        throw std::runtime_error("Additional lighting requires lighting outputs, at most 16 lights and supported dimensions.");
+    if (additionalLights.size() > MaxAdditionalLights || (!enableIndirect && !additionalLights.empty()))
+        throw std::runtime_error("Additional lighting requires lighting outputs and supports at most 16 lights.");
     mAdditionalLightCount = static_cast<unsigned int>(additionalLights.size());
+    if (enableIndirect && size_t(width)*height > std::numeric_limits<unsigned int>::max()/GetLightingPlaneCount())
+        throw std::runtime_error("Lighting planes exceed the supported dimensions.");
     std::transform(additionalLights.begin(),additionalLights.end(),mAdditionalLights.begin(),PackLight);
     mCudaContext = context;
     mStream = stream;
@@ -281,15 +283,20 @@ void OptixTracePass::Initialize(CUcontext context, CUstream stream, const OptixS
     mSbt.missRecordStrideInBytes = sizeof(EmptyRecord);
     mSbt.missRecordCount = 1;
     std::vector<HitRecord> hits(gas.GetGeometry().size());
+    std::vector<TraceMaterial> materials;
+    materials.reserve(hits.size());
     for (size_t i = 0; i < hits.size(); ++i)
     {
         CheckOptix(optixSbtRecordPackHeader(mHit, &hits[i]), "optixSbtRecordPackHeader(hit)");
         const auto &geometry = gas.GetGeometry()[i];
         hits[i].Data = {reinterpret_cast<const GasVertex *>(geometry.Vertices),
             reinterpret_cast<const GasTriangle *>(geometry.Indices),reinterpret_cast<const GasNormal *>(geometry.Normals),
-            geometry.ObjectIndex,geometry.TriangleCount,geometry.AlbedoR,geometry.AlbedoG,geometry.AlbedoB,
-            geometry.TwoSided ? 1u : 0u};
+            geometry.ObjectIndex,geometry.TriangleCount};
+        materials.push_back(geometry.Material);
     }
+    const auto materialBytes = materials.size()*sizeof(TraceMaterial);
+    CheckCuda(cuMemAlloc(&mMaterials,materialBytes),"cuMemAlloc(material table)");
+    CheckCuda(cuMemcpyHtoD(mMaterials,materials.data(),materialBytes),"cuMemcpyHtoD(material table)");
     UploadRecords(mSbt.hitgroupRecordBase, hits.data(), hits.size());
     mSbt.hitgroupRecordStrideInBytes = sizeof(HitRecord);
     mSbt.hitgroupRecordCount = static_cast<unsigned int>(hits.size());
@@ -368,6 +375,8 @@ void OptixTracePass::Enqueue(const OptixTraceLaunchParams &parameters)
     CheckCuda(cuCtxSetCurrent(mCudaContext), "cuCtxSetCurrent(trace launch)");
     if (mLaunched) CheckCuda(cuEventQuery(mLaunchDone), "Previous trace must complete before reusing launch params/output");
     *mHostParams = parameters;
+    mHostParams->Materials = reinterpret_cast<const TraceMaterial *>(mMaterials);
+    mHostParams->MaterialCount = mSbt.hitgroupRecordCount;
     CheckCuda(cuMemcpyHtoDAsync(mParams,mHostParams,sizeof(OptixTraceLaunchParams),mStream), "cuMemcpyHtoDAsync(trace params)");
     RecordCudaTiming(mTiming,CudaTimingMark::TraceBegin,mStream);
     CheckOptix(optixLaunch(mPipeline,mStream,mParams,sizeof(OptixTraceLaunchParams),&mSbt,mWidth,mHeight,1), "optixLaunch(trace)");

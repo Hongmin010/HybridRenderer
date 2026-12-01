@@ -26,27 +26,34 @@ extern "C" __global__ void __raygen__shadow()
     ShadowResult result = {};
     if (s.Position.Valid == 1.0f)
     {
-        const ShadowSettings settings = params.Settings;
-        const float3 origin = make_float3(
-            s.Position.X + s.NormalX * settings.NormalOffset,
-            s.Position.Y + s.NormalY * settings.NormalOffset,
-            s.Position.Z + s.NormalZ * settings.NormalOffset);
-        const float3 direction = make_float3(settings.LightX, settings.LightY, settings.LightZ);
-        unsigned int blocker = 0, distance = 0;
-        // Closest hit is retained for independent distance/SBT validation in this first pass.
-        // Both triangle sides are opaque. No primary camera ray or recursive lighting here.
-        optixTrace(params.Gas, origin, direction, settings.TMin, settings.TMax,
-            0.0f, OptixVisibilityMask(255), OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-            0, 1, 0, blocker, distance);
-        result.Visibility = blocker == 0 ? 1.0f : 0.0f;
-        result.Blocker = blocker;
-        result.HitDistance = __uint_as_float(distance);
         result.Valid = 1;
+        result.Visibility = 1.0f;
+        // With additional lights, the visibility view reads the lighting planes.
+        // Shadow-only launches and directional-only views still need the raw shadow result.
+        const bool traceDirectional = !params.IndirectOutput || !params.AdditionalLightCount ||
+            params.IndirectDebug || HybridIndirect::HasDirectionalIrradiance();
+        if (traceDirectional)
+        {
+            const ShadowSettings settings = params.Settings;
+            const float3 origin = make_float3(
+                s.Position.X + s.NormalX * settings.NormalOffset,
+                s.Position.Y + s.NormalY * settings.NormalOffset,
+                s.Position.Z + s.NormalZ * settings.NormalOffset);
+            const float3 direction = make_float3(settings.LightX, settings.LightY, settings.LightZ);
+            unsigned int blocker = 0, distance = 0;
+            // Closest hit supplies distance and object ID for raw shadow diagnostics.
+            optixTrace(params.Gas, origin, direction, settings.TMin, settings.TMax,
+                0.0f, OptixVisibilityMask(255), OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                0, 1, 0, blocker, distance);
+            result.Visibility = blocker == 0 ? 1.0f : 0.0f;
+            result.Blocker = blocker;
+            result.HitDistance = __uint_as_float(distance);
+        }
     }
     params.Output[i] = result;
     if (params.IndirectOutput)
     {
-        if (params.AdditionalLightCount) HybridIndirect::EvaluateAdditionalDirect(i,s);
+        HybridIndirect::EvaluateDirect(i,s,result.Visibility > 0);
         HybridIndirect::Evaluate(i,s);
     }
 }
@@ -65,6 +72,7 @@ extern "C" __global__ void __closesthit__shadow()
     if (params.QueryHits)
     {
         const auto pixel = optixGetLaunchIndex();
-        params.QueryHits[pixel.y*params.Width+pixel.x] = HybridSurface::ReadCurrentHit(*data);
+        params.QueryHits[pixel.y*params.Width+pixel.x] = HybridSurface::ReadCurrentHit(*data,
+            params.Materials[data->ObjectIndex]);
     }
 }

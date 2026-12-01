@@ -8,6 +8,7 @@ cbuffer ObjectConstants : register(b0)
     float4x4 gWorldInverseTranspose;
 
     float4 gAlbedo;
+    uint gObjectId;
 };
 
 //
@@ -35,6 +36,9 @@ struct PSInput
 {
     float4 Position : SV_POSITION;
     float3 NormalW  : NORMAL;
+#ifdef GBUFFER_LINEAR_DEPTH
+    float ViewDepth : TEXCOORD0;
+#endif
 };
 
 struct PSOutput
@@ -66,6 +70,10 @@ struct PSOutput
     //
 
     float Depth : SV_Target3;
+    uint ObjectKey : SV_Target4;
+#ifdef GBUFFER_LINEAR_DEPTH
+    float ViewDepth : SV_Target5;
+#endif
 };
 
 PSInput VSMain(VSInput input)
@@ -85,6 +93,11 @@ PSInput VSMain(VSInput input)
 
             gWorldViewProjection
         );
+#ifdef GBUFFER_LINEAR_DEPTH
+    // In the perspective camera's projection, clip w is view-space z.
+    // The rasterizer perspective-correctly interpolates this varying.
+    output.ViewDepth = output.Position.w;
+#endif
 
     //
     // Local Normal -> World Normal
@@ -165,7 +178,7 @@ PSOutput PSMain(
     //
 
     output.Albedo =
-        float4(gAlbedo.rgb,frontFace ? gAlbedo.a : 1.0f);
+        gAlbedo;
 
     //
     // RT2
@@ -192,6 +205,10 @@ PSOutput PSMain(
 
     output.Depth =
         input.Position.z;
+    output.ObjectKey = (gObjectId << 1) | (frontFace ? 0u : 1u);
+#ifdef GBUFFER_LINEAR_DEPTH
+    output.ViewDepth = input.ViewDepth;
+#endif
 
     return output;
 }

@@ -21,8 +21,8 @@ void HybridFramePipeline::Initialize(ID3D12Device *device, ID3D12CommandQueue *q
     CheckHR(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&mCompleted)),"CreateFence(hybrid frame)");
     mCompletedEvent = CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if (!mCompletedEvent) throw std::runtime_error("CreateEventW(hybrid frame) failed.");
-    mRaster.Initialize(device,format,width,height,frameCount,true,true,true);
-    mSurface.Initialize(device,GetDepth(),GetNormal(),GetAlbedo());
+    mRaster.Initialize(device,format,width,height,frameCount,scene.GetObjects().size(),true,false,true,true);
+    mSurface.Initialize(device,mRaster.GetLinearDepthBuffer(),GetNormal(),GetAlbedo(),mRaster.GetObjectKeyBuffer());
     mGas.Initialize(mSurface.GetContext(),mSurface.GetStream());
     mGas.Build(scene);
     mTrace.Initialize(mSurface.GetContext(),mSurface.GetStream(),mGas,width,height,true,false,scene.GetAdditionalLights());
@@ -30,7 +30,7 @@ void HybridFramePipeline::Initialize(ID3D12Device *device, ID3D12CommandQueue *q
     mAccumulation.SetEnabled(enableAccumulation);
     mShadow.Initialize(device,mSurface.GetContext(),mSurface.GetStream(),mTrace.GetOutputBytes());
     mIndirect.Initialize(device,mSurface.GetContext(),mSurface.GetStream(),mTrace.GetIndirectBytes());
-    mComposite.Initialize(device,GetAlbedo(),GetNormal(),GetDepth(),mShadow.GetResource(),mIndirect.GetResource(),
+    mComposite.Initialize(device,GetDepth(),mShadow.GetResource(),mIndirect.GetResource(),
         mTrace.GetLightingPlaneCount());
     mToneMap.Initialize(device,mComposite.GetOutput(),format);
     mDebug.Initialize(device,format,GetAlbedo(),GetNormal(),GetDepth());
@@ -65,7 +65,7 @@ void HybridFramePipeline::RecordRaster(ID3D12GraphicsCommandList *list, D3D12_CP
     mRaster.Render(list,output,frameIndex,camera,scene);
     mProfiler.Mark(list,DxTimingMark::RasterEnd);
     list->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
-    for (auto *resource : {GetAlbedo(),GetNormal(),GetDepth()})
+    for (auto *resource : {GetAlbedo(),GetNormal(),mRaster.GetLinearDepthBuffer(),mRaster.GetObjectKeyBuffer()})
         Transition(list,resource,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
     mProfiler.Mark(list,DxTimingMark::RasterReady);
 }
@@ -80,22 +80,23 @@ void HybridFramePipeline::EnqueueTrace(const Camera &camera, const DirectionalLi
         throw std::runtime_error("Invalid directional light.");
     mFrameLight = light;
     mFrameLight.Direction = {light.Direction.x/length,light.Direction.y/length,light.Direction.z/length};
-    XMFLOAT4X4 inverseVP;
-    XMStoreFloat4x4(&inverseVP,XMMatrixInverse(nullptr,camera.GetView()*camera.GetProjection()));
+    const auto view = camera.GetView(), projection = camera.GetProjection();
+    const auto invView = XMMatrixInverse(nullptr,view);
+    const auto viewRay = XMMatrixScaling(1.0f/XMVectorGetX(projection.r[0]),1.0f/XMVectorGetY(projection.r[1]),1.0f);
+    XMFLOAT4X4 rayToWorld;
+    XMStoreFloat4x4(&rayToWorld,viewRay*invView);
     const UINT64 value = ++mFrameValue;
     mProfiler.Metadata(samplesPerPixel,0);
     const auto surfaceBegin=mProfiler.Enabled() ? ProfileClock::now() : ProfileClock::time_point{};
-    mSurface.Execute(mQueue.Get(),value,&inverseVP._11,mProfiler.CudaEvents());
+    mSurface.Execute(mQueue.Get(),value,&rayToWorld._11,mProfiler.CudaEvents());
     if (mProfiler.Enabled()) mProfiler.CpuPhase(FrameMetric::CpuSurfaceSubmit,ProfileMilliseconds(surfaceBegin));
     const auto &direction = mFrameLight.Direction;
     mShadowSettings = {direction.x,direction.y,direction.z,0.001f,0.0001f,1e16f};
     const auto &color = light.Color;
     if (!std::isfinite(color.x) || !std::isfinite(color.y) || !std::isfinite(color.z) || color.x < 0 || color.y < 0 || color.z < 0)
         throw std::runtime_error("Directional light color must be finite and nonnegative.");
-    XMFLOAT4X4 inverseView;
-    XMStoreFloat4x4(&inverseView,XMMatrixInverse(nullptr,camera.GetView()));
     // seed=0 selects the monotonically changing frame number; explicit seeds support diagnostics.
-    const IndirectSettings indirect = {inverseView._41,inverseView._42,inverseView._43,
+    const IndirectSettings indirect = {rayToWorld._41,rayToWorld._42,rayToWorld._43,
         seed ? seed : static_cast<unsigned int>(value),color.x*light.Intensity,color.y*light.Intensity,
         color.z*light.Intensity,samplesPerPixel,maxIndirectBounces};
     const auto traceBegin=mProfiler.Enabled() ? ProfileClock::now() : ProfileClock::time_point{};
@@ -103,7 +104,7 @@ void HybridFramePipeline::EnqueueTrace(const Camera &camera, const DirectionalLi
     if (mProfiler.Enabled()) mProfiler.CpuPhase(FrameMetric::CpuTraceSubmit,ProfileMilliseconds(traceBegin));
     AccumulationState state;
     XMFLOAT4X4 viewMatrix,projectionMatrix;
-    XMStoreFloat4x4(&viewMatrix,camera.GetView()); XMStoreFloat4x4(&projectionMatrix,camera.GetProjection());
+    XMStoreFloat4x4(&viewMatrix,view); XMStoreFloat4x4(&projectionMatrix,projection);
     std::copy_n(&viewMatrix._11,16,state.Camera.begin());
     std::copy_n(&projectionMatrix._11,16,state.Camera.begin()+16);
     state.Light={direction.x,direction.y,direction.z,color.x,color.y,color.z,light.Intensity};
@@ -121,13 +122,17 @@ void HybridFramePipeline::EnqueueTrace(const Camera &camera, const DirectionalLi
 }
 
 void HybridFramePipeline::RecordComposite(ID3D12GraphicsCommandList *list, D3D12_CPU_DESCRIPTOR_HANDLE output,
-    HybridView view, float exposure)
+    HybridView view, float exposure, bool reuseRasterOutputs)
 {
-    for (auto *resource : {GetAlbedo(),GetNormal(),GetDepth()})
-        Transition(list,resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!reuseRasterOutputs)
+    {
+        for (auto *resource : {GetAlbedo(),GetNormal(),mRaster.GetLinearDepthBuffer(),mRaster.GetObjectKeyBuffer()})
+            Transition(list,resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     mProfiler.View(static_cast<UINT>(view));
     mProfiler.Mark(list,DxTimingMark::CompositeBegin);
-    mComposite.Render(list,mFrameLight,view != HybridView::Unshadowed,view == HybridView::Shadow,view == HybridView::Direct ? 1u : view == HybridView::Indirect ? 2u : 0u);
+    mComposite.Render(list,view != HybridView::Unshadowed,view == HybridView::Shadow,
+        view == HybridView::Direct ? 1u : view == HybridView::Indirect ? 2u : 0u);
     mProfiler.Mark(list,DxTimingMark::CompositeEnd);
     mToneMap.Render(list,output,exposure,view == HybridView::Shadow);
     mProfiler.Mark(list,DxTimingMark::ToneEnd);

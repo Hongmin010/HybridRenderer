@@ -30,9 +30,36 @@ extern "C" __global__ void ReconstructWorldPosition(
     output[3] = 1.0f; // Surface-valid flag, after perspective divide.
 }
 
-// Output ABI: position/valid float4, normalized normal/padding float4, albedo float4.
+// Rows 0 and 1 are camera right/up scaled by inverse projection X/Y.
+// Row 2 is camera forward, row 3 is the camera origin. Clear depth 0 is background.
+extern "C" __global__ void ReconstructLinearDepth(
+    const float *depth, const float *rayToWorld, float *positions,
+    unsigned int width, unsigned int height)
+{
+    const unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const unsigned int index = y*width+x;
+    float *output = positions+index*4;
+    const float viewZ = depth[index];
+    if (!(viewZ > 0.0f) || !isfinite(viewZ))
+    {
+        output[0] = output[1] = output[2] = output[3] = 0.0f;
+        return;
+    }
+    const float nx = 2.0f*(static_cast<float>(x)+0.5f)/width-1.0f;
+    const float ny = 1.0f-2.0f*(static_cast<float>(y)+0.5f)/height;
+    for (unsigned int c = 0; c < 3; ++c)
+    {
+        const float ray = fmaf(nx,rayToWorld[c],fmaf(ny,rayToWorld[c+4],rayToWorld[c+8]));
+        output[c] = fmaf(viewZ,ray,rayToWorld[c+12]);
+    }
+    output[3] = 1.0f;
+}
+
+// Output ABI: position/valid float4, normalized normal float3, uint object key, albedo float4.
 extern "C" __global__ void BuildSurfaceInputs(
-    const float *positions, const __half *normals, const unsigned char *albedo,
+    const float *positions, const __half *normals, const unsigned char *albedo, const unsigned int *objectKeys,
     float *surface, unsigned int width, unsigned int height)
 {
     const unsigned int x = blockIdx.x*blockDim.x + threadIdx.x;
@@ -40,20 +67,26 @@ extern "C" __global__ void BuildSurfaceInputs(
     if (x >= width || y >= height) return;
     const unsigned int index = y*width+x;
     float *output = surface+index*12;
-    for (unsigned int c = 0; c < 12; ++c) output[c] = 0.0f;
     const float *position = positions+index*4;
-    if (position[3] != 1.0f) return;
-    const float nx = __half2float(normals[index*4]);
-    const float ny = __half2float(normals[index*4+1]);
-    const float nz = __half2float(normals[index*4+2]);
-    const float lengthSquared = nx*nx + ny*ny + nz*nz;
-    if (!(lengthSquared > 0.0f)) return;
-    for (unsigned int c = 0; c < 4; ++c) output[c] = position[c];
-    const float inverseLength = rsqrtf(lengthSquared);
-    output[4] = nx*inverseLength;
-    output[5] = ny*inverseLength;
-    output[6] = nz*inverseLength;
-    // RGBA8_UNORM is stored as bytes. This copy does not apply sRGB conversion.
-    for (unsigned int c = 0; c < 4; ++c)
-        output[8+c] = static_cast<float>(albedo[index*4+c])/255.0f;
+    if (position[3] == 1.0f)
+    {
+        const float nx = __half2float(normals[index*4]);
+        const float ny = __half2float(normals[index*4+1]);
+        const float nz = __half2float(normals[index*4+2]);
+        const float lengthSquared = nx*nx + ny*ny + nz*nz;
+        if (lengthSquared > 0.0f)
+        {
+            for (unsigned int c = 0; c < 4; ++c) output[c] = position[c];
+            const float inverseLength = rsqrtf(lengthSquared);
+            output[4] = nx*inverseLength;
+            output[5] = ny*inverseLength;
+            output[6] = nz*inverseLength;
+            output[7] = __uint_as_float(objectKeys ? objectKeys[index] : 0u);
+            // RGBA8_UNORM is stored as bytes. This copy does not apply sRGB conversion.
+            for (unsigned int c = 0; c < 4; ++c)
+                output[8+c] = static_cast<float>(albedo[index*4+c])/255.0f;
+            return;
+        }
+    }
+    for (unsigned int c = 0; c < 12; ++c) output[c] = 0.0f;
 }

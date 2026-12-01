@@ -7,10 +7,11 @@
 class SurfaceInputPass
 {
 public:
-    void Initialize(ID3D12Device *device, ID3D12Resource *depth, ID3D12Resource *normal, ID3D12Resource *albedo)
-    { mInterop.Initialize(device,depth,normal,albedo,false); }
-    void Execute(ID3D12CommandQueue *queue, UINT64 value, const float *inverseVP, const CudaTimingEvents *timing = nullptr)
-    { mInterop.EnqueueCompute(queue,value,inverseVP,timing); }
+    void Initialize(ID3D12Device *device, ID3D12Resource *linearDepth, ID3D12Resource *normal,
+        ID3D12Resource *albedo, ID3D12Resource *objectKey)
+    { mInterop.Initialize(device,linearDepth,normal,albedo,false,objectKey,CudaDepthPositionReader::DepthEncoding::LinearView); }
+    void Execute(ID3D12CommandQueue *queue, UINT64 value, const float *rayToWorld, const CudaTimingEvents *timing = nullptr)
+    { mInterop.EnqueueCompute(queue,value,rayToWorld,timing); }
     CUdeviceptr GetOutput() const { return mInterop.GetDeviceSurfaceInputs(); }
     CUcontext GetContext() const { return mInterop.GetContext(); }
     CUstream GetStream() const { return mInterop.GetStream(); }

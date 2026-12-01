@@ -40,7 +40,7 @@ namespace
             const auto &vertices = object.MeshData->GetVertices();
             const auto &indices = object.MeshData->GetIndices();
             const auto world = object.ObjectTransform.GetWorldMatrix();
-            const auto transform = [&](uint16_t index)
+            const auto transform = [&](MeshIndex index)
             {
                 XMFLOAT3 value;
                 XMStoreFloat3(&value, XMVector3TransformCoord(XMLoadFloat3(&vertices[index].Position), world));
@@ -231,11 +231,12 @@ void ValidateSurfaceInputs(const SurfaceInput *surface, const WorldPosition *pos
                 Fail(frame, x, y, "CUDA/DX12 Albedo bytes differ.");
             const auto &s = surface[i];
             const float values[] = {s.Position.X,s.Position.Y,s.Position.Z,s.Position.Valid,
-                s.NormalX,s.NormalY,s.NormalZ,s.NormalPadding,s.AlbedoR,s.AlbedoG,s.AlbedoB,s.AlbedoA};
+                s.NormalX,s.NormalY,s.NormalZ,s.AlbedoR,s.AlbedoG,s.AlbedoB,s.AlbedoA};
             for (const auto value : values)
                 if (!std::isfinite(value)) Fail(frame, x, y, "Non-finite surface input.");
             if (std::memcmp(&s.Position, positions+i, sizeof(WorldPosition)) != 0)
                 Fail(frame, x, y, "Surface position differs from the CUDA position buffer.");
+            if (s.ObjectKey != 0) Fail(frame, x, y, "An unbound surface must have a zero object key.");
             if (s.Position.Valid == 0)
             {
                 for (const auto value : values)
@@ -255,7 +256,7 @@ void ValidateSurfaceInputs(const SurfaceInput *surface, const WorldPosition *pos
                 maxNormalError = std::max(maxNormalError, std::abs(actualNormal[c]-n[c]/length));
             const float unitLength = std::sqrt(s.NormalX*s.NormalX+s.NormalY*s.NormalY+s.NormalZ*s.NormalZ);
             maxUnitError = std::max(maxUnitError, std::abs(unitLength-1));
-            if (maxNormalError > 0.00001f || maxUnitError > 0.00001f || s.NormalPadding != 0)
+            if (maxNormalError > 0.00001f || maxUnitError > 0.00001f)
                 Fail(frame, x, y, "Surface normal does not match normalized G-buffer normal.");
             const float a[] = {s.AlbedoR,s.AlbedoG,s.AlbedoB,s.AlbedoA};
             for (size_t c = 0; c < 4; ++c)

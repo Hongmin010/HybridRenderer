@@ -45,8 +45,10 @@ struct OptixTraceLaunchParams
     IndirectSettings Indirect;
     unsigned int AdditionalLightCount;
     TraceLight AdditionalLights[MaxAdditionalLights];
+    const TraceMaterial *Materials; // Indexed by the same zero-based index as the GAS/SBT objects.
+    unsigned int MaterialCount;
 };
 static_assert(sizeof(ShadowResult) == 16, "ShadowResult ABI");
 static_assert(sizeof(ShadowSettings) == 24, "ShadowSettings ABI");
 static_assert(sizeof(TraceLight) == 68, "TraceLight ABI");
-static_assert(sizeof(OptixTraceLaunchParams) == 1216, "OptixTraceLaunchParams ABI");
+static_assert(sizeof(OptixTraceLaunchParams) == 1232, "OptixTraceLaunchParams ABI");

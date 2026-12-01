@@ -1,0 +1,42 @@
+<scene version="3.0.0">
+  <default name="mesh" value="wedge.obj" />
+  <integrator type="path" />
+  <sensor type="perspective">
+    <float name="fov" value="32" />
+    <float name="near_clip" value="0.1" />
+    <float name="far_clip" value="50" />
+    <transform name="to_world"><matrix value="-1 0 0 0 0 1 0 1.15 0 0 -1 6.4 0 0 0 1" /></transform>
+    <film type="hdrfilm">
+      <integer name="width" value="160" />
+      <integer name="height" value="128" />
+    </film>
+  </sensor>
+  <bsdf type="diffuse" id="ochre"><rgb name="reflectance" value="0.62 0.34 0.12" /></bsdf>
+  <bsdf type="diffuse" id="teal"><rgb name="reflectance" value="0.1 0.49 0.58" /></bsdf>
+  <bsdf type="diffuse" id="matte"><rgb name="reflectance" value="0.65 0.65 0.65" /></bsdf>
+  <bsdf type="diffuse" id="black"><rgb name="reflectance" value="0 0 0" /></bsdf>
+  <shape type="obj" id="smooth">
+    <string name="filename" value="$mesh" />
+    <transform name="to_world"><matrix value="1 0 0 -0.83 0 1 0 0 0 0 1 0 0 0 0 1" /></transform>
+    <ref id="ochre" />
+  </shape>
+  <shape type="obj" id="flat">
+    <string name="filename" value="$mesh" />
+    <boolean name="face_normals" value="true" />
+    <transform name="to_world"><matrix value="1 0 0 0.83 0 1 0 0 0 0 1 0 0 0 0 1" /></transform>
+    <ref id="teal" />
+  </shape>
+  <shape type="rectangle" id="floor">
+    <transform name="to_world"><matrix value="0 2.6 0 0 0 0 1 0 2.6 0 0 0 0 0 0 1" /></transform>
+    <ref id="matte" />
+  </shape>
+  <shape type="rectangle" id="back">
+    <transform name="to_world"><matrix value="2.6 0 0 0 0 1.6 0 1.6 0 0 1 -2 0 0 0 1" /></transform>
+    <ref id="matte" />
+  </shape>
+  <shape type="rectangle" id="light">
+    <transform name="to_world"><matrix value="0.65 0 0 -0.4 0 0 -1 2.7 0 0.55 0 0.9 0 0 0 1" /></transform>
+    <ref id="black" />
+    <emitter type="area"><rgb name="radiance" value="7 7 7" /></emitter>
+  </shape>
+</scene>

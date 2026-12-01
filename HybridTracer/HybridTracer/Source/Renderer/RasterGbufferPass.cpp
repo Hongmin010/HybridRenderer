@@ -25,6 +25,7 @@ namespace
         XMFLOAT4X4 WorldInverseTranspose;
 
         XMFLOAT4 Albedo;
+        UINT ObjectId;
     };
 
     struct PassConstants
@@ -70,7 +71,8 @@ namespace
     ComPtr<ID3DBlob> CompileShader(
         const wchar_t *filename,
         const char *entryPoint,
-        const char *target)
+        const char *target,
+        const D3D_SHADER_MACRO *defines)
     {
         std::wstring shaderPath =
             GetShaderPath(filename);
@@ -90,7 +92,7 @@ namespace
         HRESULT hr =
             D3DCompileFromFile(
                 shaderPath.c_str(),
-                nullptr,
+                defines,
                 D3D_COMPILE_STANDARD_FILE_INCLUDE,
                 entryPoint,
                 target,
@@ -155,10 +157,14 @@ void RasterGBufferPass::Initialize(
     UINT width,
     UINT height,
     UINT frameCount,
+    std::size_t objectCount,
     bool shareNormalWithCuda,
     bool shareDepthWithCuda,
-    bool shareAlbedoWithCuda)
+    bool shareAlbedoWithCuda,
+    bool shareLinearDepthWithCuda)
 {
+    mObjectCapacity = objectCount;
+    mShareLinearDepthWithCuda = shareLinearDepthWithCuda;
     CreatePipeline(
         device,
         renderTargetFormat);
@@ -306,17 +312,19 @@ void RasterGBufferPass::CreatePipeline(
     // Shader
     //
 
+    const D3D_SHADER_MACRO linearDepthDefines[] = {{"GBUFFER_LINEAR_DEPTH","1"},{nullptr,nullptr}};
+    const auto *defines = mShareLinearDepthWithCuda ? linearDepthDefines : nullptr;
     ComPtr<ID3DBlob> vertexShader =
         CompileShader(
             L"Raster.hlsl",
             "VSMain",
-            "vs_5_1");
+            "vs_5_1",defines);
 
     ComPtr<ID3DBlob> pixelShader =
         CompileShader(
             L"Raster.hlsl",
             "PSMain",
-            "ps_5_1");
+            "ps_5_1",defines);
 
     //
     // Input Layout
@@ -428,10 +436,10 @@ void RasterGBufferPass::CreatePipeline(
         D3D12_COLOR_WRITE_ENABLE_ALL;
 
     //
-    // RT0~RT3 전부 쓰기 허용
+    // Back buffer and all G-buffer targets.
     //
 
-    for (UINT i = 0; i < 4; ++i)
+    for (UINT i = 0; i < 1 + GetGBufferTargetCount(); ++i)
     {
         blendDesc.RenderTarget[i] =
             targetBlend;
@@ -500,7 +508,7 @@ void RasterGBufferPass::CreatePipeline(
     // MRT
     //
 
-    psoDesc.NumRenderTargets = 4;
+    psoDesc.NumRenderTargets = 1 + GetGBufferTargetCount();
 
     //
     // RT0 = BackBuffer
@@ -529,6 +537,8 @@ void RasterGBufferPass::CreatePipeline(
 
     psoDesc.RTVFormats[3] =
         RasterDepthFormat;
+    psoDesc.RTVFormats[4] = DXGI_FORMAT_R32_UINT;
+    if (mShareLinearDepthWithCuda) psoDesc.RTVFormats[5] = DXGI_FORMAT_R32_FLOAT;
 
     psoDesc.DSVFormat =
         DXGI_FORMAT_D32_FLOAT;
@@ -662,7 +672,7 @@ void RasterGBufferPass::CreateGBufferTargets(
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
 
     heapDesc.NumDescriptors =
-        GBufferTargetCount;
+        GetGBufferTargetCount();
 
     heapDesc.Flags =
         D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
@@ -822,6 +832,14 @@ void RasterGBufferPass::CreateGBufferTargets(
         mRasterDepthBuffer,
         2,
         shareDepthWithCuda ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE);
+    const float objectClear[4] = {};
+    createRenderTarget(DXGI_FORMAT_R32_UINT,objectClear,mObjectKeyBuffer,3,
+        shareAlbedoWithCuda ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE);
+    if (mShareLinearDepthWithCuda)
+    {
+        const float linearDepthClear[4] = {};
+        createRenderTarget(DXGI_FORMAT_R32_FLOAT,linearDepthClear,mLinearDepthBuffer,4,D3D12_HEAP_FLAG_SHARED);
+    }
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE
@@ -857,9 +875,8 @@ void RasterGBufferPass::CreateConstantBuffers(
         AlignConstantBufferSize(
             sizeof(ObjectConstants));
 
-    const UINT objectBufferSize =
-        mObjectConstantStride *
-        MaxObjects;
+    const UINT64 objectBufferSize =
+        UINT64(mObjectConstantStride) * (mObjectCapacity ? mObjectCapacity : 1);
 
     D3D12_HEAP_PROPERTIES
     uploadHeap = {};
@@ -1047,6 +1064,9 @@ void RasterGBufferPass::Render(
         rasterDepthClear,
         0,
         nullptr);
+    const auto objectKeyRTV = GetGBufferRTV(3);
+    const float objectClear[4] = {};
+    commandList->ClearRenderTargetView(objectKeyRTV,objectClear,0,nullptr);
 
     //
     // Clear Depth Test Buffer
@@ -1069,12 +1089,20 @@ void RasterGBufferPass::Render(
     //
 
     D3D12_CPU_DESCRIPTOR_HANDLE
-    renderTargets[4] =
+    renderTargets[2 + BaseGBufferTargetCount] =
         {
             backBufferRTV,
             albedoRTV,
             normalRTV,
-            rasterDepthRTV};
+            rasterDepthRTV,
+            objectKeyRTV};
+    if (mLinearDepthBuffer)
+    {
+        const float linearDepthClear[4] = {};
+        const auto linearDepthRTV = GetGBufferRTV(4);
+        commandList->ClearRenderTargetView(linearDepthRTV,linearDepthClear,0,nullptr);
+        renderTargets[5] = linearDepthRTV;
+    }
 
     //
     // Pipeline
@@ -1089,7 +1117,7 @@ void RasterGBufferPass::Render(
         &mScissorRect);
 
     commandList->OMSetRenderTargets(
-        4,
+        1 + GetGBufferTargetCount(),
         renderTargets,
         FALSE,
         &dsv);
@@ -1159,10 +1187,10 @@ void RasterGBufferPass::Render(
     const auto &objects =
         scene.GetObjects();
 
-    if (objects.size() > MaxObjects)
+    if (objects.size() > mObjectCapacity)
     {
         throw std::runtime_error(
-            "Scene contains too many objects.");
+            "Scene exceeds the initialized raster object buffer capacity.");
     }
 
     for (std::size_t i = 0;
@@ -1179,7 +1207,7 @@ void RasterGBufferPass::Render(
         {
             continue;
         }
-        auto *pipeline = object.MaterialData && object.MaterialData->TwoSided ?
+        auto *pipeline = object.MaterialData && object.MaterialData->IsTwoSided() ?
             mTwoSidedPipelineState.Get() : mPipelineState.Get();
         if (pipeline != activePipeline)
         {
@@ -1238,7 +1266,7 @@ void RasterGBufferPass::Render(
                     albedo.x,
                     albedo.y,
                     albedo.z,
-                    (255.0f-static_cast<float>(object.MaterialData->EmitterLight))/255.0f};
+                    1.0f};
         }
         else
         {
@@ -1257,6 +1285,7 @@ void RasterGBufferPass::Render(
         const UINT objectIndex =
             static_cast<UINT>(
                 i);
+        constants.ObjectId = objectIndex+1;
 
         std::uint8_t *constantAddress =
             mObjectConstants[frameIndex]
