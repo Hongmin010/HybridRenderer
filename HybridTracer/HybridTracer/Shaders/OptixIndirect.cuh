@@ -119,12 +119,13 @@ namespace HybridIndirect
         using namespace HybridBSDF;
         if (!HasContinuousLobes(bsdf)) return {};
         const auto &light = params.AdditionalLights[lightIndex];
+        const bool rectangle = light.Kind == TraceLightKind::Rectangle;
         Vector3 direction = ReadVector(light.PositionOrDirection);
         Vector3 target = direction;
         float weight = 1.0f;
         if (light.Kind != TraceLightKind::Directional)
         {
-            if (light.Kind == TraceLightKind::Rectangle)
+            if (rectangle)
             {
                 const auto u = Scale(ReadVector(light.HalfU),2*LightUniform(pixel,sample,vertex,lightIndex,0)-1);
                 const auto v = Scale(ReadVector(light.HalfV),2*LightUniform(pixel,sample,vertex,lightIndex,1)-1);
@@ -134,17 +135,17 @@ namespace HybridIndirect
             const float distanceSquared = Dot(delta,delta);
             if (!(distanceSquared > 0) || !isfinite(distanceSquared)) return {};
             direction = Scale(delta,rsqrtf(distanceSquared));
-            if (light.Kind == TraceLightKind::Rectangle)
-            {
-                const float inversePdf = InverseRectanglePdf(light,distanceSquared,direction);
-                if (!(inversePdf > 0) || !isfinite(inversePdf)) return {};
-                weight = inversePdf*PowerWeight(1.0f,Pdf(bsdf,ns,direction,wo)*inversePdf);
-            }
-            else weight = 1.0f/distanceSquared;
+            weight = rectangle ? InverseRectanglePdf(light,distanceSquared,direction) : 1.0f/distanceSquared;
         }
         const float cosine = Dot(ns,direction);
         if (cosine <= 0 || Dot(ng,direction) <= 0 || !(weight > 0) || !isfinite(weight)) return {};
-        const auto f = Eval(bsdf,ns,direction,wo);
+        const auto evaluation = EvalPdf(bsdf,ns,direction,wo,rectangle);
+        if (rectangle)
+        {
+            weight *= PowerWeight(1.0f,evaluation.Pdf*weight);
+            if (!(weight > 0) || !isfinite(weight)) return {};
+        }
+        const auto f = evaluation.Value;
         const float factor = cosine*weight;
         const Vector3 unoccluded = {f.X*light.Emission[0]*factor,
             f.Y*light.Emission[1]*factor,f.Z*light.Emission[2]*factor};

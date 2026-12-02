@@ -4,6 +4,9 @@
     <ClCompile Include="C:\GitHub\HybridRenderer\HybridTracer\HybridTracer\Source\Scene\SceneFile.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="C:\GitHub\HybridRenderer\HybridTracer\HybridTracer\Source\Scene\ObjMesh.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <CustomBuild Include="C:\GitHub\HybridRenderer\HybridTracer\CmakeLists.txt" />

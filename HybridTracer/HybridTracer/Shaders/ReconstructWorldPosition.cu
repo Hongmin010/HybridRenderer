@@ -66,7 +66,8 @@ extern "C" __global__ void BuildSurfaceInputs(
     const unsigned int y = blockIdx.y*blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
     const unsigned int index = y*width+x;
-    float *output = surface+index*12;
+    // Each 48-byte surface packet has three 16-byte aligned slots.
+    float4 *output = reinterpret_cast<float4 *>(surface)+index*3;
     const float *position = positions+index*4;
     if (position[3] == 1.0f)
     {
@@ -76,17 +77,19 @@ extern "C" __global__ void BuildSurfaceInputs(
         const float lengthSquared = nx*nx + ny*ny + nz*nz;
         if (lengthSquared > 0.0f)
         {
-            for (unsigned int c = 0; c < 4; ++c) output[c] = position[c];
+            output[0] = reinterpret_cast<const float4 *>(positions)[index];
             const float inverseLength = rsqrtf(lengthSquared);
-            output[4] = nx*inverseLength;
-            output[5] = ny*inverseLength;
-            output[6] = nz*inverseLength;
-            output[7] = __uint_as_float(objectKeys ? objectKeys[index] : 0u);
+            const float key = __uint_as_float(objectKeys ? objectKeys[index] : 0u);
+            output[1] = make_float4(nx*inverseLength,ny*inverseLength,nz*inverseLength,key);
             // RGBA8_UNORM is stored as bytes. This copy does not apply sRGB conversion.
-            for (unsigned int c = 0; c < 4; ++c)
-                output[8+c] = static_cast<float>(albedo[index*4+c])/255.0f;
+            const uchar4 color = reinterpret_cast<const uchar4 *>(albedo)[index];
+            output[2] = make_float4(static_cast<float>(color.x)/255.0f,static_cast<float>(color.y)/255.0f,
+                static_cast<float>(color.z)/255.0f,static_cast<float>(color.w)/255.0f);
             return;
         }
     }
-    for (unsigned int c = 0; c < 12; ++c) output[c] = 0.0f;
+    const float4 zero = make_float4(0,0,0,0);
+    output[0] = zero;
+    output[1] = zero;
+    output[2] = zero;
 }

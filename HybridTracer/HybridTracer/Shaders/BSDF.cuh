@@ -236,6 +236,32 @@ namespace HybridBSDF
         return 0;
     }
 
+    struct Evaluation
+    {
+        Vector3 Value;
+        float Pdf;
+    };
+
+    __device__ __forceinline__ Evaluation EvalPdf(const Parameters &bsdf, Vector3 normal,
+        Vector3 incoming, Vector3 outgoing, bool needPdf)
+    {
+        switch (bsdf.Kind)
+        {
+        case Model::Diffuse:
+            return {EvalDiffuseBRDF(bsdf.Reflectance,normal,incoming,outgoing),
+                needPdf ? PdfDiffuse(normal,incoming,outgoing) : 0.0f};
+        case Model::RoughConductor:
+        {
+            const auto geometry = ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.Alpha);
+            return {ConductorValue(bsdf,geometry),needPdf ? ConductorDensity(geometry) : 0.0f};
+        }
+        case Model::Mirror:
+        case Model::Dielectric:
+            return {};
+        }
+        return {};
+    }
+
     // The caller supplies two independent uniform samples in [0, 1).
     __device__ __forceinline__ SampleResult Sample(const Parameters &bsdf, Vector3 normal,
         Vector3 outgoing, float u1, float u2, bool frontFace = true)
