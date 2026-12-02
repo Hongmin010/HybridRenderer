@@ -16,12 +16,31 @@ namespace HybridBSDF
         Vector3 K = {};
         float Alpha = 0.1f;
     };
+    struct PreparedConductorParameters
+    {
+        Vector3 EtaSquaredMinusKSquared = {};
+        Vector3 TwiceEtaK = {};
+        float Alpha = 0.1f;
+        float AlphaSquared = 0.1f*0.1f;
+    };
+
+#if defined(__CUDACC__)
+    __host__ __device__
+#endif
+    inline PreparedConductorParameters PrepareConductor(const ConductorParameters &metal)
+    {
+        const auto &eta = metal.Eta;
+        const auto &k = metal.K;
+        return {{eta.X*eta.X-k.X*k.X,eta.Y*eta.Y-k.Y*k.Y,eta.Z*eta.Z-k.Z*k.Z},
+            {2.0f*eta.X*k.X,2.0f*eta.Y*k.Y,2.0f*eta.Z*k.Z},metal.Alpha,metal.Alpha > 0 ? metal.Alpha*metal.Alpha : 0.0f};
+    }
+
     struct Parameters
     {
         Vector3 Reflectance; // Transmission tint for a dielectric.
         Model Kind;
         InterfaceIor Ior;
-        ConductorParameters Conductor;
+        PreparedConductorParameters Conductor;
     };
 
     enum class SampleMeasure : unsigned int { Invalid, SolidAngle, Discrete };
@@ -38,6 +57,6 @@ namespace HybridBSDF
     };
     static_assert(sizeof(Vector3) == 12, "Vector3 ABI");
     static_assert(sizeof(ConductorParameters) == 28, "Conductor parameters ABI");
-    static_assert(sizeof(Parameters) == 52, "BSDF Parameters ABI");
+    static_assert(sizeof(Parameters) == 56, "BSDF Parameters ABI");
     static_assert(sizeof(SampleResult) == 36, "BSDF SampleResult ABI");
 }

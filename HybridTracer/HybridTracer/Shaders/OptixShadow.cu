@@ -11,7 +11,6 @@ extern "C" __global__ void __raygen__shadow()
     const unsigned int i = pixel.y * params.Width + pixel.x;
     if (params.QueryRays)
     {
-        params.QueryHits[i] = {};
         const auto ray = params.QueryRays[i];
         if (HybridSurface::ValidRay(ray))
         {
@@ -19,7 +18,9 @@ extern "C" __global__ void __raygen__shadow()
             optixTrace(params.Gas,make_float3(ray.OriginX,ray.OriginY,ray.OriginZ),
                 make_float3(ray.DirectionX,ray.DirectionY,ray.DirectionZ),ray.TMin,ray.TMax,
                 0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
+            if (blocker) return;
         }
+        params.QueryHits[i] = {};
         return;
     }
     const SurfaceInput s = params.Surfaces[i];
@@ -53,8 +54,9 @@ extern "C" __global__ void __raygen__shadow()
     params.Output[i] = result;
     if (params.IndirectOutput)
     {
-        HybridIndirect::EvaluateDirect(i,s,result.Visibility > 0);
-        HybridIndirect::Evaluate(i,s);
+        const auto material = s.Position.Valid == 1.0f ? HybridIndirect::PrimaryMaterial(s) : TraceMaterial{};
+        HybridIndirect::EvaluateDirect(i,s,result.Visibility > 0,material);
+        HybridIndirect::Evaluate(i,s,material);
     }
 }
 

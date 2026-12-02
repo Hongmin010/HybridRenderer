@@ -8,7 +8,7 @@ extern "C" __global__ void ProbeDiffuseSamples(const DiffuseProbeInput *input, D
     if (i >= count) return;
     const auto query = input[i];
     DiffuseProbeOutput result = {};
-    const Parameters bsdf = {query.Albedo,query.Kind,{},query.Conductor};
+    const Parameters bsdf = {query.Albedo,query.Kind,{},PrepareConductor(query.Conductor)};
     result.Sample = Sample(bsdf,query.Normal,query.Outgoing,query.U1,query.U2);
     if (result.Sample.Measure == SampleMeasure::SolidAngle)
     {
@@ -38,7 +38,7 @@ extern "C" __global__ void ProbeDiffuseEval(const DiffuseEvalInput *input, Diffu
     const unsigned int i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
     const auto query = input[i];
-    const Parameters bsdf = {query.Albedo,query.Kind,{},query.Conductor};
+    const Parameters bsdf = {query.Albedo,query.Kind,{},PrepareConductor(query.Conductor)};
     output[i] = {Eval(bsdf,query.Normal,query.Incoming,query.Outgoing),
         Pdf(bsdf,query.Normal,query.Incoming,query.Outgoing)};
 }

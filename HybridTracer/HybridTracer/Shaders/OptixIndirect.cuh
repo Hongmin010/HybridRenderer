@@ -204,7 +204,7 @@ namespace HybridIndirect
     }
 
     __device__ __forceinline__ void EvaluateDirect(unsigned int pixel, const SurfaceInput &surface,
-        bool directionalVisible)
+        bool directionalVisible, const TraceMaterial &material)
     {
         using namespace HybridBSDF;
         IndirectLighting direct = {}, unshadowed = {};
@@ -213,7 +213,6 @@ namespace HybridIndirect
             direct.Valid = unshadowed.Valid = 1;
             const Vector3 position = {surface.Position.X,surface.Position.Y,surface.Position.Z};
             const Vector3 normal = {surface.NormalX,surface.NormalY,surface.NormalZ};
-            const auto material = PrimaryMaterial(surface);
             const bool frontFace = (surface.ObjectKey & 1u) == 0;
             const auto wo = Normalize({params.Indirect.CameraX-position.X,
                 params.Indirect.CameraY-position.Y,params.Indirect.CameraZ-position.Z});
@@ -258,7 +257,7 @@ namespace HybridIndirect
             params.IndirectOutput[pixel+ShadowedDirectPlane*pixels] = direct;
     }
 
-    __device__ __forceinline__ void Evaluate(unsigned int i, const SurfaceInput &a)
+    __device__ __forceinline__ void Evaluate(unsigned int i, const SurfaceInput &a, const TraceMaterial &material)
     {
         using namespace HybridBSDF;
         IndirectLighting result = {};
@@ -269,7 +268,7 @@ namespace HybridIndirect
             result.Valid = 1;
             const auto &settings = params.Settings;
             const Vector3 nA = {a.NormalX,a.NormalY,a.NormalZ};
-            const auto primaryBsdf = PrimaryMaterial(a).Bsdf;
+            const auto &primaryBsdf = material.Bsdf;
             const Vector3 woA = Normalize({params.Indirect.CameraX-a.Position.X,
                 params.Indirect.CameraY-a.Position.Y,params.Indirect.CameraZ-a.Position.Z});
             const Vector3 light = {settings.LightX,settings.LightY,settings.LightZ};
@@ -299,11 +298,10 @@ namespace HybridIndirect
                         debug.WeightR=sample.Weight.X; debug.WeightG=sample.Weight.Y; debug.WeightB=sample.Weight.Z;
                         debug.Pdf=sample.Pdf; debug.SampleValid=1;
                     }
-                    params.QueryHits[i] = {};
                     unsigned int blocker = 0, distance = 0;
                     optixTrace(params.Gas,origin,make_float3(d.X,d.Y,d.Z),settings.TMin,settings.TMax,
                         0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
-                    const SurfaceHit hit = params.QueryHits[i];
+                    const SurfaceHit hit = blocker ? params.QueryHits[i] : SurfaceHit{};
                     if (record) debug.Hit = hit;
                     if (!hit.Valid || (!hit.FrontFace && !hit.TwoSided)) break;
                     frontFace = hit.FrontFace != 0;

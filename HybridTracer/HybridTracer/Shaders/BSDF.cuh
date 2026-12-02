@@ -111,10 +111,10 @@ namespace HybridBSDF
             SampleMeasure::Discrete,ScatterEvent::Transmission};
     }
 
-    __device__ __forceinline__ float BeckmannD(float cosH, float alpha)
+    __device__ __forceinline__ float BeckmannD(float cosH, float alphaSquared)
     {
         const float cosSquared = fminf(cosH*cosH,1.0f);
-        const float scaled = alpha*alpha*cosSquared;
+        const float scaled = alphaSquared*cosSquared;
         if (!(scaled > 0)) return 0;
         const float falloff = expf(-(1.0f-cosSquared)/scaled);
         return falloff > 0 ? InvPi*falloff/scaled/cosSquared : 0;
@@ -129,14 +129,13 @@ namespace HybridBSDF
         return 2.0f/(cosine*(1.0f+erff(a))+scaledSine*expf(-a*a)*invSqrtPi);
     }
 
-    __device__ __forceinline__ float ConductorFresnel(float cosine, float eta, float k)
+    __device__ __forceinline__ float ConductorFresnel(float cosine, float etaSquaredMinusKSquared, float twiceEtaK)
     {
-        if (eta == 1 && k == 0) return 0;
+        if (etaSquaredMinusKSquared == 1 && twiceEtaK == 0) return 0;
         const float cosSquared = cosine*cosine;
         const float sinSquared = 1.0f-cosSquared;
-        const float etaSquared = eta*eta, kSquared = k*k;
-        const float real = etaSquared-kSquared-sinSquared;
-        const float magnitude = hypotf(real,2.0f*eta*k);
+        const float real = etaSquaredMinusKSquared-sinSquared;
+        const float magnitude = hypotf(real,twiceEtaK);
         const float rootReal = sqrtf(fmaxf(0.5f*(magnitude+real),0.0f));
         const float sumS = magnitude+cosSquared, crossS = 2.0f*cosine*rootReal;
         const float sumP = cosSquared*magnitude+sinSquared*sinSquared, crossP = crossS*sinSquared;
@@ -150,25 +149,25 @@ namespace HybridBSDF
         float CosI, CosO, CosH, CosOH, D;
     };
 
-    __device__ __forceinline__ ConductorGeometry ConductorTerms(Vector3 n, Vector3 wi, Vector3 wo, float alpha)
+    __device__ __forceinline__ ConductorGeometry ConductorTerms(Vector3 n, Vector3 wi, Vector3 wo, float alphaSquared)
     {
         const float cosI = Dot(n,wi), cosO = Dot(n,wo);
-        if (!(cosI > 0 && cosO > 0 && alpha > 0)) return {};
+        if (!(cosI > 0 && cosO > 0 && alphaSquared > 0)) return {};
         const auto h = Normalize({wi.X+wo.X,wi.Y+wo.Y,wi.Z+wo.Z});
         const float cosH = Dot(n,h), cosOH = Dot(wo,h);
         if (!(cosH > 0 && cosOH > 0)) return {};
-        return {cosI,cosO,cosH,cosOH,BeckmannD(cosH,alpha)};
+        return {cosI,cosO,cosH,cosOH,BeckmannD(cosH,alphaSquared)};
     }
 
-    __device__ __forceinline__ Vector3 ConductorValue(const Parameters &bsdf, const ConductorGeometry &g)
+    __device__ Vector3 ConductorValue(const Parameters &bsdf, const ConductorGeometry &g)
     {
         if (!(g.D > 0)) return {};
         const auto &m = bsdf.Conductor;
         const float factor = 0.25f*g.D*BeckmannSmithOverCosine(g.CosI,m.Alpha)*BeckmannSmithOverCosine(g.CosO,m.Alpha);
         const float cosine = fminf(g.CosOH,1.0f);
-        return {factor*bsdf.Reflectance.X*ConductorFresnel(cosine,m.Eta.X,m.K.X),
-            factor*bsdf.Reflectance.Y*ConductorFresnel(cosine,m.Eta.Y,m.K.Y),
-            factor*bsdf.Reflectance.Z*ConductorFresnel(cosine,m.Eta.Z,m.K.Z)};
+        return {factor*bsdf.Reflectance.X*ConductorFresnel(cosine,m.EtaSquaredMinusKSquared.X,m.TwiceEtaK.X),
+            factor*bsdf.Reflectance.Y*ConductorFresnel(cosine,m.EtaSquaredMinusKSquared.Y,m.TwiceEtaK.Y),
+            factor*bsdf.Reflectance.Z*ConductorFresnel(cosine,m.EtaSquaredMinusKSquared.Z,m.TwiceEtaK.Z)};
     }
 
     __device__ __forceinline__ float ConductorDensity(const ConductorGeometry &g)
@@ -177,7 +176,7 @@ namespace HybridBSDF
         return g.D > 0 ? g.D*g.CosH/(4.0f*g.CosOH) : 0;
     }
 
-    __device__ __forceinline__ SampleResult SampleConductor(const Parameters &bsdf, Vector3 n, Vector3 wo, float u1, float u2)
+    __device__ SampleResult SampleConductor(const Parameters &bsdf, Vector3 n, Vector3 wo, float u1, float u2)
     {
         const float alpha = bsdf.Conductor.Alpha;
         if (!(alpha > 0 && Dot(n,wo) > 0 && u1 >= 0 && u1 < 1 && u2 >= 0 && u2 < 1)) return {};
@@ -191,7 +190,7 @@ namespace HybridBSDF
         const float cosOH = Dot(wo,h);
         if (!(cosOH > 0)) return {};
         const auto wi = Reflect(h,wo,cosOH);
-        const auto g = ConductorTerms(n,wi,wo,alpha);
+        const auto g = ConductorTerms(n,wi,wo,bsdf.Conductor.AlphaSquared);
         const float pdf = ConductorDensity(g);
         if (!(pdf > 0) || !isfinite(pdf)) return {};
         return {wi,pdf,Scale(ConductorValue(bsdf,g),g.CosI/pdf),SampleMeasure::SolidAngle};
@@ -217,7 +216,7 @@ namespace HybridBSDF
         case Model::Diffuse: return EvalDiffuseBRDF(bsdf.Reflectance,normal,incoming,outgoing);
         case Model::Mirror: return {};
         case Model::Dielectric: return {};
-        case Model::RoughConductor: return ConductorValue(bsdf,ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.Alpha));
+        case Model::RoughConductor: return ConductorValue(bsdf,ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.AlphaSquared));
         }
         return {};
     }
@@ -231,7 +230,7 @@ namespace HybridBSDF
         case Model::Diffuse: return PdfDiffuse(normal,incoming,outgoing);
         case Model::Mirror: return 0;
         case Model::Dielectric: return 0;
-        case Model::RoughConductor: return ConductorDensity(ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.Alpha));
+        case Model::RoughConductor: return ConductorDensity(ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.AlphaSquared));
         }
         return 0;
     }
@@ -252,7 +251,7 @@ namespace HybridBSDF
                 needPdf ? PdfDiffuse(normal,incoming,outgoing) : 0.0f};
         case Model::RoughConductor:
         {
-            const auto geometry = ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.Alpha);
+            const auto geometry = ConductorTerms(normal,incoming,outgoing,bsdf.Conductor.AlphaSquared);
             return {ConductorValue(bsdf,geometry),needPdf ? ConductorDensity(geometry) : 0.0f};
         }
         case Model::Mirror:

@@ -172,7 +172,7 @@ void OptixSceneGAS::Build(const Scene &scene)
         geometry.VertexCount = static_cast<unsigned int>(vertices.size());
         geometry.TriangleCount = static_cast<unsigned int>(triangles.size());
         geometry.Material = {{{albedo.x,albedo.y,albedo.z},object.MaterialData->BsdfModel,
-            object.MaterialData->Ior,object.MaterialData->Conductor},
+            object.MaterialData->Ior,HybridBSDF::PrepareConductor(object.MaterialData->Conductor)},
             object.MaterialData->IsTwoSided() ? 1u : 0u,object.MaterialData->EmitterLight};
         const size_t vertexBytes = vertices.size()*sizeof(GasVertex);
         const size_t indexBytes = triangles.size()*sizeof(GasTriangle);

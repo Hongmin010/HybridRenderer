@@ -21,5 +21,5 @@ struct SceneHitData
 static_assert(sizeof(GasVertex) == 16, "GasVertex ABI");
 static_assert(sizeof(GasTriangle) == 12, "GasTriangle ABI");
 static_assert(sizeof(GasNormal) == 16, "GasNormal ABI");
-static_assert(sizeof(TraceMaterial) == 60, "TraceMaterial ABI");
+static_assert(sizeof(TraceMaterial) == 64, "TraceMaterial ABI");
 static_assert(sizeof(SceneHitData) == 32, "SceneHitData ABI");
