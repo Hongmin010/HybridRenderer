@@ -4,11 +4,25 @@
 
 extern "C" { __constant__ OptixTraceLaunchParams params; }
 #include "OptixIndirect.cuh"
+#if defined(RECORD_CAMERA_SUBPATH) || defined(RENDER_BDPT_FRAME)
+#include "OptixLightSubpath.cuh"
+#include "OptixBdptConnections.cuh"
+#endif
 
 extern "C" __global__ void __raygen__shadow()
 {
+#ifdef RECORD_CAMERA_SUBPATH
+    if (params.BdptOutput)
+    {
+        HybridBdpt::Record();
+        return;
+    }
+#endif
     const uint3 pixel = optixGetLaunchIndex();
     const unsigned int i = pixel.y * params.Width + pixel.x;
+#ifdef RENDER_BDPT_FRAME
+    HybridBdpt::Render(i);
+#else
     if (params.QueryRays)
     {
         const auto ray = params.QueryRays[i];
@@ -57,7 +71,11 @@ extern "C" __global__ void __raygen__shadow()
         const auto material = s.Position.Valid == 1.0f ? HybridIndirect::PrimaryMaterial(s) : TraceMaterial{};
         HybridIndirect::EvaluateDirect(i,s,result.Visibility > 0,material);
         HybridIndirect::Evaluate(i,s,material);
+#ifdef RECORD_CAMERA_SUBPATH
+        if (params.LightPath && i == params.CameraPathPixel) HybridLightPath::Record(i);
+#endif
     }
+#endif
 }
 
 extern "C" __global__ void __miss__shadow()

@@ -26,7 +26,7 @@ public:
     void Initialize(ID3D12Device *device, ID3D12Resource *depth,
         ID3D12Resource *normal = nullptr, ID3D12Resource *albedo = nullptr,
         bool enableReadback = true, ID3D12Resource *objectKey = nullptr,
-        DepthEncoding encoding = DepthEncoding::Projected);
+        DepthEncoding encoding = DepthEncoding::Projected, ID3D12Resource *primitiveKey = nullptr);
     // Matrix: inverse ViewProjection for projected depth or the scaled camera basis for linear depth.
     // Both matrices are 16 row-major floats.
     // Finish the previous readback before reusing this module's pinned buffers.
@@ -40,6 +40,7 @@ public:
     const std::uint8_t *GetAlbedoPixels() const { return mHostAlbedo; }
     const SurfaceInput *GetSurfaceInputs() const { return mHostSurface; }
     CUdeviceptr GetDeviceSurfaceInputs() const { return mDeviceSurface; }
+    CUdeviceptr GetDevicePrimitiveKeys() const { return mSurfaceSource[3]; }
     CUcontext GetContext() const { return mContext; }
     CUstream GetStream() const { return mStream; }
 
@@ -61,13 +62,13 @@ private:
     WorldPosition *mHostPositions = nullptr;
     UINT mWidth = 0, mHeight = 0;
     UINT64 mLastValue = 0;
-    static constexpr size_t SurfaceTextureSlots = 3;
+    static constexpr size_t SurfaceTextureSlots = 4;
     size_t mSurfaceTextureCount = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> mSurfaceTextures[SurfaceTextureSlots];
     CUexternalMemory mSurfaceMemory[SurfaceTextureSlots] = {};
     CUmipmappedArray mSurfaceMipmaps[SurfaceTextureSlots] = {};
     CUarray mSurfaceArrays[SurfaceTextureSlots] = {};
-    CUdeviceptr mSurfaceSource[SurfaceTextureSlots] = {}; // half4 normal, uchar4 albedo, uint object key
+    CUdeviceptr mSurfaceSource[SurfaceTextureSlots] = {}; // half4 normal, uchar4 albedo, uint object and primitive keys
     CUfunction mSurfaceKernel = nullptr;
     CUdeviceptr mDeviceSurface = 0;
     std::uint8_t *mHostAlbedo = nullptr;

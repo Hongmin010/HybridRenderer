@@ -15,17 +15,25 @@ HybridFramePipeline::~HybridFramePipeline()
 }
 
 void HybridFramePipeline::Initialize(ID3D12Device *device, ID3D12CommandQueue *queue, DXGI_FORMAT format,
-    UINT width, UINT height, UINT frameCount, const Scene &scene, bool enableProfiling, bool enableAccumulation)
+    UINT width, UINT height, UINT frameCount, const Scene &scene, bool enableProfiling, bool enableAccumulation,
+    std::optional<CameraSubpathTarget> cameraSubpath, bool bdpt)
 {
+    if (bdpt && (cameraSubpath || scene.GetDirectionalLight().Intensity > 0))
+        throw std::invalid_argument("Full-frame BDPT requires a finite-light scene and a separate run from subpath capture.");
+    mBdpt = bdpt;
+    mCameraSubpath = cameraSubpath;
     mQueue = queue;
     CheckHR(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&mCompleted)),"CreateFence(hybrid frame)");
     mCompletedEvent = CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if (!mCompletedEvent) throw std::runtime_error("CreateEventW(hybrid frame) failed.");
-    mRaster.Initialize(device,format,width,height,frameCount,scene.GetObjects().size(),true,false,true,true);
-    mSurface.Initialize(device,mRaster.GetLinearDepthBuffer(),GetNormal(),GetAlbedo(),mRaster.GetObjectKeyBuffer());
+    mRaster.Initialize(device,format,width,height,frameCount,scene.GetObjects().size(),true,false,true,true,
+        mCameraSubpath.has_value() || mBdpt);
+    mSurface.Initialize(device,mRaster.GetLinearDepthBuffer(),GetNormal(),GetAlbedo(),mRaster.GetObjectKeyBuffer(),
+        mBdpt ? mRaster.GetPrimitiveKeyBuffer() : nullptr);
     mGas.Initialize(mSurface.GetContext(),mSurface.GetStream());
     mGas.Build(scene);
-    mTrace.Initialize(mSurface.GetContext(),mSurface.GetStream(),mGas,width,height,true,false,scene.GetAdditionalLights());
+    mTrace.Initialize(mSurface.GetContext(),mSurface.GetStream(),mGas,width,height,true,false,scene.GetAdditionalLights(),
+        mCameraSubpath.has_value(),mBdpt);
     mAccumulation.Initialize(mSurface.GetContext(),mSurface.GetStream(),width,height,mTrace.GetLightingPlaneCount());
     mAccumulation.SetEnabled(enableAccumulation);
     mShadow.Initialize(device,mSurface.GetContext(),mSurface.GetStream(),mTrace.GetOutputBytes());
@@ -67,6 +75,7 @@ void HybridFramePipeline::RecordRaster(ID3D12GraphicsCommandList *list, D3D12_CP
     list->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
     for (auto *resource : {GetAlbedo(),GetNormal(),mRaster.GetLinearDepthBuffer(),mRaster.GetObjectKeyBuffer()})
         Transition(list,resource,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
+    if (mBdpt) Transition(list,GetRasterPrimitiveKeys(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
     mProfiler.Mark(list,DxTimingMark::RasterReady);
 }
 
@@ -100,7 +109,8 @@ void HybridFramePipeline::EnqueueTrace(const Camera &camera, const DirectionalLi
         seed ? seed : static_cast<unsigned int>(value),color.x*light.Intensity,color.y*light.Intensity,
         color.z*light.Intensity,samplesPerPixel,maxIndirectBounces};
     const auto traceBegin=mProfiler.Enabled() ? ProfileClock::now() : ProfileClock::time_point{};
-    mTrace.LaunchIndirect(mSurface.GetOutput(),mShadowSettings,indirect);
+    mTrace.LaunchIndirect(mSurface.GetOutput(),mShadowSettings,indirect,mCameraSubpath ? &*mCameraSubpath : nullptr,
+        mSurface.GetPrimitiveKeys());
     if (mProfiler.Enabled()) mProfiler.CpuPhase(FrameMetric::CpuTraceSubmit,ProfileMilliseconds(traceBegin));
     AccumulationState state;
     XMFLOAT4X4 viewMatrix,projectionMatrix;
@@ -128,16 +138,23 @@ void HybridFramePipeline::RecordComposite(ID3D12GraphicsCommandList *list, D3D12
     {
         for (auto *resource : {GetAlbedo(),GetNormal(),mRaster.GetLinearDepthBuffer(),mRaster.GetObjectKeyBuffer()})
             Transition(list,resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (mBdpt) Transition(list,GetRasterPrimitiveKeys(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
-    mProfiler.View(static_cast<UINT>(view));
-    mProfiler.Mark(list,DxTimingMark::CompositeBegin);
+    if (!reuseRasterOutputs)
+    {
+        mProfiler.View(static_cast<UINT>(view));
+        mProfiler.Mark(list,DxTimingMark::CompositeBegin);
+    }
     mComposite.Render(list,view != HybridView::Unshadowed,view == HybridView::Shadow,
         view == HybridView::Direct ? 1u : view == HybridView::Indirect ? 2u : 0u);
-    mProfiler.Mark(list,DxTimingMark::CompositeEnd);
+    if (!reuseRasterOutputs) mProfiler.Mark(list,DxTimingMark::CompositeEnd);
     mToneMap.Render(list,output,exposure,view == HybridView::Shadow);
-    mProfiler.Mark(list,DxTimingMark::ToneEnd);
+    if (!reuseRasterOutputs) mProfiler.Mark(list,DxTimingMark::ToneEnd);
     if (view >= HybridView::Albedo && view <= HybridView::Depth)
         mDebug.Render(list,output,static_cast<UINT>(view));
-    mProfiler.Mark(list,DxTimingMark::DebugEnd);
-    mProfiler.Resolve(list);
+    if (!reuseRasterOutputs)
+    {
+        mProfiler.Mark(list,DxTimingMark::DebugEnd);
+        mProfiler.Resolve(list);
+    }
 }

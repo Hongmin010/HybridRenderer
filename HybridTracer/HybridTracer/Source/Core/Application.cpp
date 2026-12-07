@@ -36,7 +36,7 @@ Application::~Application()
 }
 
 int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned int maxIndirectBounces,
-    const std::filesystem::path &sceneFile)
+    const std::filesystem::path &sceneFile, bool bdpt)
 {
     const auto path = sceneFile.empty() ? DefaultSceneFile() : sceneFile;
     const auto description = ReadSceneFile(path);
@@ -84,9 +84,10 @@ int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned i
         UpdateCamera();
     }
 #ifdef HYBRIDTRACER_HAS_HYBRID_RENDERER
+    const UINT samplesPerFrame = bdpt ? 1u : 4u;
     mHybrid = std::make_unique<HybridFramePipeline>();
     mHybrid->Initialize(mDX12.GetDevice(),mDX12.GetCommandQueue(),mDX12.GetBackBufferFormat(),
-        width,height,FrameCount,mScene,profile,accumulation);
+        width,height,FrameCount,mScene,profile,accumulation,std::nullopt,bdpt);
     std::optional<FrameTiming> latestTiming;
     std::unique_ptr<FrameTimingLog> timingLog;
     if (profile) timingLog=std::make_unique<FrameTimingLog>(L"HybridTracerTimings.csv");
@@ -150,7 +151,7 @@ int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned i
 #ifdef HYBRIDTRACER_HAS_HYBRID_RENDERER
         mHybrid->RecordRaster(list,output,index,mCamera,mScene);
         list = mDX12.SubmitAndContinue();
-        mHybrid->EnqueueTrace(mCamera,mScene.GetDirectionalLight(),4,0,maxIndirectBounces);
+        mHybrid->EnqueueTrace(mCamera,mScene.GetDirectionalLight(),samplesPerFrame,0,maxIndirectBounces);
         mHybrid->RecordComposite(list,output,static_cast<HybridView>(mDebugMode));
 #else
         mRasterPass.Render(list,output,index,mCamera,mScene);
@@ -173,7 +174,7 @@ int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned i
         }
         const auto &history=mHybrid->GetAccumulationInfo();
         std::wostringstream title;
-        title<<titles[mDebugMode]<<L" | Max indirect bounces "<<maxIndirectBounces<<L" | Accum "<<(history.Enabled ? L"ON ":L"OFF ")
+        title<<titles[mDebugMode]<< (bdpt ? L" | BDPT" : L" | PT") <<L" | Max indirect bounces "<<maxIndirectBounces<<L" | Accum "<<(history.Enabled ? L"ON ":L"OFF ")
             <<history.Frames<<L"f / "<<history.SamplesPerPixel<<L" spp | T:toggle R:reset";
         if (latestTiming) title<<L" | GPU "<<std::fixed<<std::setprecision(2)
             <<latestTiming->At(FrameMetric::GpuSpan)<<L" ms | Accum "<<latestTiming->At(FrameMetric::Accumulation)<<L" ms";
@@ -182,7 +183,7 @@ int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned i
         {
             const UINT expected[]={1,2,3,4,1,2,0,1,2,1,1,2};
             const UINT frames=(!accumulation && rendered<6) ? 0u:expected[rendered];
-            if (history.Frames!=frames || history.SamplesPerPixel!=UINT64(frames)*4)
+            if (history.Frames!=frames || history.SamplesPerPixel!=UINT64(frames)*samplesPerFrame)
                 throw std::runtime_error("Window smoke accumulation/reset/toggle failed.");
         }
 #endif

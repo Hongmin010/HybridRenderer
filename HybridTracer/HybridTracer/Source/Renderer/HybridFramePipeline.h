@@ -9,6 +9,7 @@
 #include "DebugViewPass.h"
 #include "FrameProfiler.h"
 #include "TemporalAccumulationPass.h"
+#include <optional>
 
 enum class HybridView : UINT { Lit = 0, Albedo = 1, Normal = 2, Depth = 3, Shadow = 4, Unshadowed = 5, Direct = 6, Indirect = 7 };
 
@@ -19,7 +20,8 @@ class HybridFramePipeline
 public:
     ~HybridFramePipeline();
     void Initialize(ID3D12Device *device, ID3D12CommandQueue *queue, DXGI_FORMAT outputFormat,
-        UINT width, UINT height, UINT frameCount, const Scene &scene, bool enableProfiling = false, bool enableAccumulation = true);
+        UINT width, UINT height, UINT frameCount, const Scene &scene, bool enableProfiling = false,
+        bool enableAccumulation = true, std::optional<CameraSubpathTarget> cameraSubpath = std::nullopt, bool bdpt = false);
     void RecordRaster(ID3D12GraphicsCommandList *list, D3D12_CPU_DESCRIPTOR_HANDLE output,
         UINT frameIndex, const Camera &camera, const Scene &scene);
     // Call AFTER submitting raster commands. Does not perform a CPU image readback/wait.
@@ -45,6 +47,7 @@ public:
     ID3D12Resource *GetAlbedo() const { return mRaster.GetAlbedoBuffer(); }
     ID3D12Resource *GetNormal() const { return mRaster.GetNormalBuffer(); }
     ID3D12Resource *GetDepth() const { return mRaster.GetRasterDepthBuffer(); }
+    ID3D12Resource *GetRasterPrimitiveKeys() const { return mRaster.GetPrimitiveKeyBuffer(); }
     ID3D12Resource *GetHDR() const { return mComposite.GetOutput(); }
     ID3D12Resource *GetSharedShadow() const { return mShadow.GetResource(); }
     ID3D12Resource *GetSharedIndirect() const { return mIndirect.GetResource(); }
@@ -52,10 +55,15 @@ public:
     CUdeviceptr GetDeviceRawIndirect() const { return mTrace.GetDeviceIndirect(); }
     CUdeviceptr GetDeviceShadow() const { return mTrace.GetDeviceOutput(); }
     CUdeviceptr GetDeviceSurfaces() const { return mSurface.GetOutput(); }
+    CUdeviceptr GetDeviceCameraSubpath() const { return mTrace.GetDeviceCameraSubpath(); }
+    CUdeviceptr GetDeviceLightSubpath() const { return mTrace.GetDeviceLightSubpath(); }
+    BdptConnectionSet ReadBdptConnections(HybridBSDF::Vector3 rasterNormal)
+    { return mTrace.ReadBdptConnections(mShadowSettings,rasterNormal); }
     CUcontext GetCudaContext() const { return mSurface.GetContext(); }
     const ShadowSettings &GetShadowSettings() const { return mShadowSettings; }
     const DirectionalLight &GetFrameLight() const { return mFrameLight; }
 private:
+    bool mBdpt = false;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> mQueue;
     Microsoft::WRL::ComPtr<ID3D12Fence> mCompleted;
     HANDLE mCompletedEvent = nullptr;
@@ -72,5 +80,6 @@ private:
     DebugViewPass mDebug;
     DirectionalLight mFrameLight;
     ShadowSettings mShadowSettings = {};
+    std::optional<CameraSubpathTarget> mCameraSubpath;
     FrameProfiler mProfiler;
 };

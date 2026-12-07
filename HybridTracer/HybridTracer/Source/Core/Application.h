@@ -22,7 +22,7 @@ public:
     ~Application();
 
     int Run(bool smokeTest = false, bool profile = false, bool accumulation = true,
-        unsigned int maxIndirectBounces = DefaultIndirectBounces, const std::filesystem::path &sceneFile = {});
+        unsigned int maxIndirectBounces = DefaultIndirectBounces, const std::filesystem::path &sceneFile = {}, bool bdpt = false);
 
     HWND GetWindowHandle() const
     {

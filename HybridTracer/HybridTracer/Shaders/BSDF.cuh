@@ -6,6 +6,7 @@
 // away from the surface. The shading normal faces the outgoing direction.
 namespace HybridBSDF
 {
+    enum class TransportMode { Radiance, Importance };
     constexpr float Pi = 3.14159265358979323846f;
     constexpr float InvPi = 0.31830988618379067154f;
 
@@ -79,7 +80,7 @@ namespace HybridBSDF
     }
 
     __device__ __forceinline__ SampleResult SampleDielectric(const Parameters &bsdf, Vector3 normal,
-        Vector3 outgoing, float u, bool frontFace)
+        Vector3 outgoing, float u, bool frontFace, TransportMode mode)
     {
         if (!IsReflectance(bsdf.Reflectance) || !IsUnit(normal) || !IsUnit(outgoing) ||
             !(u >= 0 && u < 1)) return {};
@@ -106,8 +107,8 @@ namespace HybridBSDF
         const auto normalComponent = Scale(n,eta*cosI-cosT);
         const auto direction = Normalize({normalComponent.X-eta*outgoing.X,
             normalComponent.Y-eta*outgoing.Y,normalComponent.Z-eta*outgoing.Z});
-        // Fresnel transmission cancels its selection probability. Camera paths transport radiance.
-        return {direction,1.0f-fresnel,Scale(bsdf.Reflectance,etaSquared),
+        // Fresnel transmission cancels its selection probability. Only radiance has the eta-squared factor.
+        return {direction,1.0f-fresnel,Scale(bsdf.Reflectance,mode == TransportMode::Radiance ? etaSquared : 1.0f),
             SampleMeasure::Discrete,ScatterEvent::Transmission};
     }
 
@@ -263,13 +264,13 @@ namespace HybridBSDF
 
     // The caller supplies two independent uniform samples in [0, 1).
     __device__ __forceinline__ SampleResult Sample(const Parameters &bsdf, Vector3 normal,
-        Vector3 outgoing, float u1, float u2, bool frontFace = true)
+        Vector3 outgoing, float u1, float u2, bool frontFace = true, TransportMode mode = TransportMode::Radiance)
     {
         switch (bsdf.Kind)
         {
         case Model::Diffuse: return SampleDiffuse(bsdf.Reflectance,normal,outgoing,u1,u2);
         case Model::Mirror: return SampleMirror(bsdf.Reflectance,normal,outgoing);
-        case Model::Dielectric: return SampleDielectric(bsdf,normal,outgoing,u1,frontFace);
+        case Model::Dielectric: return SampleDielectric(bsdf,normal,outgoing,u1,frontFace,mode);
         case Model::RoughConductor: return SampleConductor(bsdf,normal,outgoing,u1,u2);
         }
         return {};

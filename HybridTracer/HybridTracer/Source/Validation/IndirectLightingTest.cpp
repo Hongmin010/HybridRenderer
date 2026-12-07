@@ -283,7 +283,7 @@ namespace
         floorMaterial->Albedo={0.5f,0.25f,0.5f};
         scene.AddObject(std::move(floor),std::move(floorMaterial),Transform{});
         OptixSceneGAS gas; gas.Initialize(cuda.Context,cuda.Stream); gas.Build(scene);
-        OptixTracePass pass; pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true);
+        OptixTracePass pass; pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true,true);
         const ShadowSettings shadow={1,lightY,0,0.001f,0.0001f,100000};
         for (size_t i=0;i<Count;++i) cuda.Host[i]={{0,0,0,1},0,1,0,0,0.8f,0.6f,0.4f,1};
         cuda.Host[0]={}; // Background must remain invalid even when zero bounces are requested.
@@ -306,11 +306,102 @@ namespace
             }
             std::cout<<"PASS: analytic ceiling/floor, "<<bounces<<" indirect bounces; max linear RGB error="<<maxError<<".\n";
         }
+
+        const IndirectSettings settings={0,0.0015f,0,71,float(Pi),float(2*Pi),float(0.5*Pi),4,2};
+        const CameraSubpathTarget target{1,0,settings.SamplesPerPixel-1};
+        IndirectSampleDebug debug = {};
+        CheckCuda(cuMemcpyDtoH(&debug,pass.GetDeviceIndirectDebug()+sizeof(debug),sizeof(debug)),"cuMemcpyDtoH(Lambert diagnostics)");
+        OptixTracePass recording;
+        const std::vector<SceneLight> emitters = {
+            PointLight{{0,0,0},{1,1,1},2},
+            RectangleLight{{0,0,0},{0.25f,0,0},{0,0,-0.25f},{1,1,1},3}};
+        recording.Initialize(cuda.Context,cuda.Stream,gas,2,1,true,false,emitters,true);
+        recording.LaunchIndirect(cuda.Input,shadow,settings,&target);
+        CheckCuda(cuStreamSynchronize(cuda.Stream),"cuStreamSynchronize(Lambert camera subpath)");
+        CameraSubpath path = {};
+        CheckCuda(cuMemcpyDtoH(&path,recording.GetDeviceCameraSubpath(),sizeof(path)),"cuMemcpyDtoH(Lambert camera subpath)");
+        const auto &a = path.Vertices[0];
+        const auto &b = path.Vertices[1];
+        Require(path.VertexCount == 3 && debug.SampleValid && debug.Hit.Valid && a.SamplePdf == debug.Pdf &&
+            a.Measure == HybridBSDF::SampleMeasure::SolidAngle && b.Measure == HybridBSDF::SampleMeasure::SolidAngle &&
+            a.SampleDirection.X == debug.Ray.DirectionX && a.SampleDirection.Y == debug.Ray.DirectionY &&
+            a.SampleDirection.Z == debug.Ray.DirectionZ && b.MaterialIndex == debug.Hit.ObjectIndex &&
+            b.PrimitiveIndex == debug.Hit.PrimitiveIndex && b.Position.X == debug.Hit.PositionX &&
+            b.Position.Y == debug.Hit.PositionY && b.Position.Z == debug.Hit.PositionZ,
+            "The selected stochastic Lambert ray, PDF or intersection differs from the legacy path.");
+        std::cout<<"PASS: selected stochastic Lambert sample matches the prior PT ray, PDF, and intersection exactly.\n";
+        Require(b.ReverseMeasure == HybridBSDF::SampleMeasure::SolidAngle &&
+            std::abs(b.ReversePdf-std::abs(b.DirectionToPrevious.Y)/Pi) < 1e-7,
+            "Reverse Lambert PDF must use the direction from the ceiling back to A.");
+        std::cout<<"PASS: reverse Lambert density matches cos(B to A)/pi.\n";
+
+        auto extended = settings;
+        extended.MaxBounces = MaxIndirectBounces;
+        recording.LaunchIndirect(cuda.Input,shadow,extended,&target);
+        CheckCuda(cuStreamSynchronize(cuda.Stream),"cuStreamSynchronize(extended camera subpath)");
+        CheckCuda(cuMemcpyDtoH(&path,recording.GetDeviceCameraSubpath(),sizeof(path)),"cuMemcpyDtoH(extended camera subpath)");
+        Require(path.MaxBounces == MaxIndirectBounces && path.VertexCount == MaxIndirectBounces+1 &&
+            path.Vertices[path.VertexCount-1].Measure == HybridBSDF::SampleMeasure::Invalid,
+            "Camera path must record its configured bounce limit and the final unsampled hit.");
+
+        auto emissionSettings = settings;
+        emissionSettings.MaxBounces = 0;
+        emissionSettings.SamplesPerPixel = 1;
+        const CameraSubpathTarget emitterTarget{0,0,0}; // Invalid raster surface, valid independent light path.
+        struct EmissionStats { unsigned int Count = 0; double Sum = 0, SquareSum = 0; bool FullPath = false; };
+        EmissionStats point, rectangle;
+        for (unsigned int draw = 0; draw < 512; ++draw)
+        {
+            emissionSettings.Seed = settings.Seed+draw;
+            recording.LaunchIndirect(cuda.Input,shadow,emissionSettings,&emitterTarget);
+            CheckCuda(cuStreamSynchronize(cuda.Stream),"cuStreamSynchronize(light subpath)");
+            LightSubpath light = {};
+            CheckCuda(cuMemcpyDtoH(&light,recording.GetDeviceLightSubpath(),sizeof(light)),"cuMemcpyDtoH(light subpath)");
+            const auto &emitter = light.Emitter;
+            const bool isRectangle = emitter.Kind == TraceLightKind::Rectangle;
+            auto &stats = isRectangle ? rectangle : point;
+            const double cosine = isRectangle ? emitter.Direction.Y : emitter.Direction.Z;
+            const double pdf = isRectangle ? cosine/Pi : 1/(4*Pi);
+            const double initial = isRectangle ? 1.5*Pi : 16*Pi;
+            const V direction = {emitter.Direction.X,emitter.Direction.Y,emitter.Direction.Z};
+            Require(emitter.SelectionPdf == 0.5f && std::abs(Dot(direction,direction)-1) < 1e-5 &&
+                std::abs(emitter.DirectionPdf-pdf) < 1e-6 &&
+                Error({emitter.Throughput.X,emitter.Throughput.Y,emitter.Throughput.Z},{initial,initial,initial}) < 2e-5,
+                "Light launch PDF or throughput differs from the analytic emitter.");
+            if (isRectangle)
+                Require(emitter.LightIndex == 1 && emitter.PositionPdf == 4 && cosine > 0 &&
+                    std::abs(emitter.Position.X) <= 0.25f && emitter.Position.Y == 0 && std::abs(emitter.Position.Z) <= 0.25f,
+                    "Rectangle emitter must sample its footprint and forward hemisphere.");
+            else
+                Require(emitter.Kind == TraceLightKind::Point && emitter.LightIndex == 0 && emitter.PositionPdf == 1 &&
+                    emitter.Position.X == 0 && emitter.Position.Y == 0 && emitter.Position.Z == 0,
+                    "Point emitter must retain its discrete position.");
+            Require(light.ScatterCount <= LightSubpathMaxScatters && light.SurfaceCount <= LightSubpathMaxScatters+1,
+                "Light path exceeded its fixed scatter limit.");
+            if (light.SurfaceCount == LightSubpathMaxScatters+1)
+            {
+                const auto &end = light.Surfaces[LightSubpathMaxScatters];
+                Require(light.ScatterCount == LightSubpathMaxScatters && end.Measure == HybridBSDF::SampleMeasure::Invalid &&
+                    Error({end.Throughput.X,end.Throughput.Y,end.Throughput.Z},{initial*0.125,initial*0.125,initial*0.375}) < 2e-5,
+                    "Two Lambert scatters must apply both reflectances and leave the last hit unsampled.");
+                stats.FullPath = true;
+            }
+            ++stats.Count;
+            stats.Sum += cosine;
+            stats.SquareSum += cosine*cosine;
+        }
+        Require(point.FullPath && rectangle.FullPath && point.Count > 190 && rectangle.Count > 190 &&
+            std::abs(point.Sum/point.Count) < 0.12 && std::abs(point.SquareSum/point.Count-1.0/3) < 0.07 &&
+            std::abs(rectangle.Sum/rectangle.Count-2.0/3) < 0.07 && std::abs(rectangle.SquareSum/rectangle.Count-0.5) < 0.07,
+            "Light samples must follow the expected uniform selection, sphere and cosine hemisphere distributions.");
+        std::cout<<"PASS: camera follows its configured limit; point and rectangle light paths have analytic PDFs and weights,"
+            " expected direction distributions, and exactly two scatters when both succeed.\n";
     }
 
     void AnalyticMirror(ID3D12Device *device,Cuda &cuda)
     {
         using HybridBSDF::Model;
+        using HybridBSDF::SampleMeasure;
         Scene scene;
         auto addPlane = [&](float x0,float x1,float y,float z0,float z1,bool up,Model model,XMFLOAT3 color)
         {
@@ -330,10 +421,11 @@ namespace
         addPlane(1.7f,2,0.6f,0.19f,0.27f,false,Model::Diffuse,{0,0,0});
         OptixSceneGAS gas; gas.Initialize(cuda.Context,cuda.Stream); gas.Build(scene);
         OptixTracePass pass;
-        pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true,true,{
+        const std::vector<SceneLight> lights = {
             RectangleLight{{1.75f,1,0},{0.22f,0,0},{0,0,0.38f},{1,2,3},2},
             RectangleLight{{-2.625f,0.5f,0},{0.24f,0,0},{0,0,-0.24f},{2,1,1},3},
-            PointLight{{3,3,0},{1,1,1},8}});
+            PointLight{{3,3,0},{1,1,1},8}};
+        pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true,true,lights);
         const ShadowSettings shadow={0,1,0,0.001f,0.0001f,100};
         const SurfaceInput probes[] = {
             {{2,0,0,1},0,1,0,2,0,0,0,1},
@@ -379,6 +471,48 @@ namespace
             Error({debug.Ray.DirectionX,debug.Ray.DirectionY,debug.Ray.DirectionZ},{-0.6,0.8,0}) < 1e-6,
             "Mirror ray direction/mass or the reflected mirror hit differs from the analytic path.");
         std::cout<<"PASS: mirror reflection direction and probability mass, direct visibility and secondary mirror radiance.\n";
+
+        // Compare the recording module with the regular PT module on the same seeded launch.
+        settings.MaxBounces = 2;
+        pass.LaunchIndirect(cuda.Input,shadow,settings);
+        const auto reference = Read(cuda,pass);
+        CheckCuda(cuMemcpyDtoH(&debug,pass.GetDeviceIndirectDebug()+sizeof(debug),sizeof(debug)),"cuMemcpyDtoH(legacy path)");
+        OptixTracePass recording;
+        recording.Initialize(cuda.Context,cuda.Stream,gas,static_cast<UINT>(Count),1,true,true,lights,true);
+        const auto readPath = [&](const CameraSubpathTarget &target)
+        {
+            recording.LaunchIndirect(cuda.Input,shadow,settings,&target);
+            const auto lighting = Read(cuda,recording);
+            if (settings.MaxBounces == 2)
+                Require(std::memcmp(reference.data(),lighting.data(),reference.size()*sizeof(IndirectLighting)) == 0,
+                    "Camera subpath recording changed PT radiance.");
+            CameraSubpath recorded = {};
+            CheckCuda(cuMemcpyDtoH(&recorded,recording.GetDeviceCameraSubpath(),sizeof(recorded)),"cuMemcpyDtoH(camera subpath)");
+            return recorded;
+        };
+        const CameraSubpathTarget target{1,0,settings.SamplesPerPixel-1};
+        const auto path = readPath(target);
+        const auto &a = path.Vertices[0];
+        const auto &b = path.Vertices[1];
+        Require(path.VertexCount == 3 && path.Seed == settings.Seed && path.SampleIndex == target.SampleIndex &&
+            a.MaterialIndex == 0 && b.MaterialIndex == debug.Hit.ObjectIndex && b.PrimitiveIndex == debug.Hit.PrimitiveIndex &&
+            b.Position.X == debug.Hit.PositionX && b.Position.Y == debug.Hit.PositionY && b.Position.Z == debug.Hit.PositionZ &&
+            a.SampleDirection.X == debug.Ray.DirectionX && a.SampleDirection.Y == debug.Ray.DirectionY &&
+            a.SampleDirection.Z == debug.Ray.DirectionZ && a.SamplePdf == debug.Pdf,
+            "Camera subpath differs from the legacy first scattering ray or intersection.");
+        Require(a.Throughput.X == 1 && a.Throughput.Y == 1 && a.Throughput.Z == 1 &&
+            b.Throughput.X == debug.WeightR && b.Throughput.Y == debug.WeightG && b.Throughput.Z == debug.WeightB &&
+            a.Measure == SampleMeasure::Discrete && a.SamplePdf == 1 && b.Measure == SampleMeasure::Discrete && b.SamplePdf == 1 &&
+            b.ReverseMeasure == SampleMeasure::Discrete && b.ReversePdf == 1 &&
+            Error({b.SampleDirection.X,b.SampleDirection.Y,b.SampleDirection.Z},{-0.6,-0.8,0}) < 1e-6,
+            "Camera subpath arrival throughput, mirror event or reverse probability mass is incorrect.");
+        Require(readPath({3,0,target.SampleIndex}).VertexCount == 0,"A background path must have no vertices.");
+        settings.MaxBounces = 1;
+        const auto oneBounce = readPath(target);
+        Require(oneBounce.VertexCount == 2 && oneBounce.Vertices[1].Measure == SampleMeasure::Invalid &&
+            oneBounce.Vertices[1].ReverseMeasure == SampleMeasure::Invalid,
+            "A recorded hit must distinguish arrival from an unsampled scattering event.");
+        std::cout<<"PASS: camera subpath matches legacy ray/PDF/hit and exact PT radiance, mirror mass in both directions, background and unsampled B.\n";
     }
 
     void AnalyticDielectric(ID3D12Device *device,Cuda &cuda)
@@ -393,7 +527,7 @@ namespace
         const double cosT = std::sqrt(1.0-0.4*0.4);
         const float panelX = static_cast<float>(-2*0.4/cosT-0.6/0.8);
         pass.Initialize(cuda.Context,cuda.Stream,gas,static_cast<unsigned int>(Count),1,true,true,{
-            RectangleLight{{panelX,0,2},{0.36f,0,0},{0,-0.4f,0},{2,1,0.5f},3}});
+            RectangleLight{{panelX,0,2},{0.36f,0,0},{0,-0.4f,0},{2,1,0.5f},3}},true);
         const ShadowSettings shadow={0,1,0,0.001f,0.0001f,100};
         for (size_t i=0; i<Count; ++i) cuda.Host[i]={{0,0,-1,1},0,0,-1,2,0,0,0,1};
         Upload(cuda);
@@ -407,7 +541,7 @@ namespace
         const double rs = (0.8-1.5*cosT)/(0.8+1.5*cosT);
         const double rp = (1.5*0.8-cosT)/(1.5*0.8+cosT);
         const double fresnel = (rs*rs+rp*rp)/2;
-        size_t reflected = 0, emerged = 0;
+        size_t reflected = 0, emerged = 0, transmissionPixel = 0;
         for (size_t i=0; i<Count; ++i)
         {
             const auto &sample = debug[i];
@@ -429,13 +563,31 @@ namespace
                 direct.R == 0 && direct.G == 0 && direct.B == 0,
                 "The far glass boundary must intercept the first interface's connection to the emitter.");
             const auto &bounce = through[i];
-            if (bounce.R > 0) ++emerged;
+            if (bounce.R > 0)
+            {
+                ++emerged;
+                transmissionPixel = i;
+            }
             Require(Error({bounce.R,bounce.G,bounce.B},bounce.R > 0 ? V{6,3,1.5} : V{}) < 1e-6,
                 "The entry and exit radiance factors must cancel across the clear slab.");
         }
         Require(std::abs(double(reflected)/Count-fresnel) < 0.008 &&
             std::abs(double(emerged)/Count-(1-fresnel)*(1-fresnel)) < 0.008,
             "Dielectric reflection and two-interface transmission frequencies disagree with Fresnel.");
+
+        const CameraSubpathTarget transmissionTarget{static_cast<UINT>(transmissionPixel),0,0};
+        auto twoBounces = entry;
+        twoBounces.MaxBounces = 2;
+        pass.LaunchIndirect(cuda.Input,shadow,twoBounces,&transmissionTarget);
+        CheckCuda(cuStreamSynchronize(cuda.Stream),"cuStreamSynchronize(dielectric camera subpath)");
+        CameraSubpath transmission = {};
+        CheckCuda(cuMemcpyDtoH(&transmission,pass.GetDeviceCameraSubpath(),sizeof(transmission)),"cuMemcpyDtoH(dielectric camera subpath)");
+        const auto &exit = transmission.Vertices[1];
+        Require(transmission.VertexCount == 2 && exit.Event == HybridBSDF::ScatterEvent::Transmission &&
+            exit.ReverseMeasure == HybridBSDF::SampleMeasure::Discrete &&
+            std::abs(exit.ReversePdf-(1-fresnel)) < 1e-6,
+            "Reverse transmission mass differs from the analytic Fresnel probability.");
+        std::cout<<"PASS: reverse transmission mass matches the reciprocal Fresnel interface.\n";
 
         for (size_t i=0; i<Count; ++i) cuda.Host[i]={{0,0,1,1},0,0,-1,3,0,0,0,1};
         Upload(cuda);

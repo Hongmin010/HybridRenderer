@@ -161,10 +161,14 @@ void RasterGBufferPass::Initialize(
     bool shareNormalWithCuda,
     bool shareDepthWithCuda,
     bool shareAlbedoWithCuda,
-    bool shareLinearDepthWithCuda)
+    bool shareLinearDepthWithCuda,
+    bool recordPrimitiveId)
 {
+    if (recordPrimitiveId && !shareLinearDepthWithCuda)
+        throw std::invalid_argument("Camera subpath primitive IDs require the hybrid linear-depth G-buffer.");
     mObjectCapacity = objectCount;
     mShareLinearDepthWithCuda = shareLinearDepthWithCuda;
+    mRecordPrimitiveId = recordPrimitiveId;
     CreatePipeline(
         device,
         renderTargetFormat);
@@ -313,7 +317,8 @@ void RasterGBufferPass::CreatePipeline(
     //
 
     const D3D_SHADER_MACRO linearDepthDefines[] = {{"GBUFFER_LINEAR_DEPTH","1"},{nullptr,nullptr}};
-    const auto *defines = mShareLinearDepthWithCuda ? linearDepthDefines : nullptr;
+    const D3D_SHADER_MACRO pathDefines[] = {{"GBUFFER_LINEAR_DEPTH","1"},{"GBUFFER_PRIMITIVE_ID","1"},{nullptr,nullptr}};
+    const auto *defines = mRecordPrimitiveId ? pathDefines : mShareLinearDepthWithCuda ? linearDepthDefines : nullptr;
     ComPtr<ID3DBlob> vertexShader =
         CompileShader(
             L"Raster.hlsl",
@@ -539,6 +544,7 @@ void RasterGBufferPass::CreatePipeline(
         RasterDepthFormat;
     psoDesc.RTVFormats[4] = DXGI_FORMAT_R32_UINT;
     if (mShareLinearDepthWithCuda) psoDesc.RTVFormats[5] = DXGI_FORMAT_R32_FLOAT;
+    if (mRecordPrimitiveId) psoDesc.RTVFormats[6] = DXGI_FORMAT_R32_UINT;
 
     psoDesc.DSVFormat =
         DXGI_FORMAT_D32_FLOAT;
@@ -840,6 +846,8 @@ void RasterGBufferPass::CreateGBufferTargets(
         const float linearDepthClear[4] = {};
         createRenderTarget(DXGI_FORMAT_R32_FLOAT,linearDepthClear,mLinearDepthBuffer,4,D3D12_HEAP_FLAG_SHARED);
     }
+    if (mRecordPrimitiveId)
+        createRenderTarget(DXGI_FORMAT_R32_UINT,objectClear,mPrimitiveKeyBuffer,5,D3D12_HEAP_FLAG_SHARED);
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE
@@ -1089,7 +1097,7 @@ void RasterGBufferPass::Render(
     //
 
     D3D12_CPU_DESCRIPTOR_HANDLE
-    renderTargets[2 + BaseGBufferTargetCount] =
+    renderTargets[3 + BaseGBufferTargetCount] =
         {
             backBufferRTV,
             albedoRTV,
@@ -1102,6 +1110,11 @@ void RasterGBufferPass::Render(
         const auto linearDepthRTV = GetGBufferRTV(4);
         commandList->ClearRenderTargetView(linearDepthRTV,linearDepthClear,0,nullptr);
         renderTargets[5] = linearDepthRTV;
+    }
+    if (mPrimitiveKeyBuffer)
+    {
+        renderTargets[6] = GetGBufferRTV(5);
+        commandList->ClearRenderTargetView(renderTargets[6],objectClear,0,nullptr);
     }
 
     //

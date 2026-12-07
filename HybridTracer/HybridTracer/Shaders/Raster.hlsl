@@ -74,6 +74,9 @@ struct PSOutput
 #ifdef GBUFFER_LINEAR_DEPTH
     float ViewDepth : SV_Target5;
 #endif
+#ifdef GBUFFER_PRIMITIVE_ID
+    uint PrimitiveKey : SV_Target6;
+#endif
 };
 
 PSInput VSMain(VSInput input)
@@ -121,7 +124,11 @@ PSInput VSMain(VSInput input)
 
 PSOutput PSMain(
     PSInput input,
-    bool frontFace : SV_IsFrontFace)
+#ifdef GBUFFER_PRIMITIVE_ID
+    uint primitive : SV_PrimitiveID,
+#endif
+    bool frontFace : SV_IsFrontFace
+    )
 {
     PSOutput output;
 
@@ -208,6 +215,9 @@ PSOutput PSMain(
     output.ObjectKey = (gObjectId << 1) | (frontFace ? 0u : 1u);
 #ifdef GBUFFER_LINEAR_DEPTH
     output.ViewDepth = input.ViewDepth;
+#endif
+#ifdef GBUFFER_PRIMITIVE_ID
+    output.PrimitiveKey = primitive + 1u; // Zero is reserved for background.
 #endif
 
     return output;

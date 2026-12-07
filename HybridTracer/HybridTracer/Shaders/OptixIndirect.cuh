@@ -257,12 +257,72 @@ namespace HybridIndirect
             params.IndirectOutput[pixel+ShadowedDirectPlane*pixels] = direct;
     }
 
+#if defined(RECORD_CAMERA_SUBPATH) || defined(RENDER_BDPT_FRAME)
+    __device__ __forceinline__ void RecordScatter(SubpathVertex &vertex, const SampleResult &sample)
+    {
+        if (sample.Measure == HybridBSDF::SampleMeasure::Invalid) return;
+        vertex.SampleDirection = sample.Direction;
+        vertex.SampleWeight = sample.Weight;
+        vertex.SamplePdf = sample.Pdf;
+        vertex.Measure = sample.Measure;
+        vertex.Event = sample.Event;
+    }
+
+    __device__ __forceinline__ void RecordReverse(SubpathVertex &vertex, const HybridBSDF::Parameters &bsdf,
+        Vector3 ns, Vector3 wo, const SampleResult &sample)
+    {
+        using namespace HybridBSDF;
+        // Mirror reflection and smooth dielectric Fresnel selection preserve the inverse event's mass.
+        vertex.ReversePdf = sample.Measure == SampleMeasure::Discrete ? sample.Pdf : Pdf(bsdf,ns,wo,sample.Direction);
+        vertex.ReverseMeasure = sample.Measure;
+    }
+
+    __device__ __forceinline__ void RecordHit(SubpathVertex &vertex, const SurfaceHit &hit,
+        Vector3 direction, Vector3 throughput)
+    {
+        using namespace HybridBSDF;
+        vertex.Position = {hit.PositionX,hit.PositionY,hit.PositionZ};
+        vertex.GeometricNormal = {hit.GeometricNormalX,hit.GeometricNormalY,hit.GeometricNormalZ};
+        vertex.ShadingNormal = {hit.ShadingNormalX,hit.ShadingNormalY,hit.ShadingNormalZ};
+        const auto oriented = hit.FrontFace ? vertex.GeometricNormal : Scale(vertex.GeometricNormal,-1);
+        if (Dot(vertex.ShadingNormal,oriented) < 0) vertex.ShadingNormal = Scale(vertex.ShadingNormal,-1);
+        vertex.DirectionToPrevious = Scale(direction,-1);
+        vertex.Throughput = throughput;
+        vertex.MaterialIndex = hit.ObjectIndex;
+        vertex.PrimitiveIndex = hit.PrimitiveIndex;
+        vertex.FrontFace = hit.FrontFace;
+    }
+#endif
+
     __device__ __forceinline__ void Evaluate(unsigned int i, const SurfaceInput &a, const TraceMaterial &material)
     {
         using namespace HybridBSDF;
         IndirectLighting result = {};
         IndirectSampleDebug debug = {};
         result.Valid = a.Position.Valid == 1.0f ? 1u : 0u;
+#ifdef RECORD_CAMERA_SUBPATH
+        auto *path = i == params.CameraPathPixel ? params.CameraPath : nullptr;
+        if (path)
+        {
+            *path = {};
+            path->Seed = params.Indirect.Seed;
+            path->SampleIndex = params.CameraPathSample;
+            path->MaxBounces = params.Indirect.MaxBounces;
+            if (result.Valid)
+            {
+                auto &first = path->Vertices[0];
+                first.Position = {a.Position.X,a.Position.Y,a.Position.Z};
+                first.ShadingNormal = {a.NormalX,a.NormalY,a.NormalZ};
+                first.DirectionToPrevious = Normalize({params.Indirect.CameraX-a.Position.X,
+                    params.Indirect.CameraY-a.Position.Y,params.Indirect.CameraZ-a.Position.Z});
+                const auto objectId = SurfaceObjectId(a.ObjectKey);
+                first.MaterialIndex = objectId ? objectId-1 : ~0u;
+                first.FrontFace = (a.ObjectKey & 1u) == 0;
+                first.Throughput = {1,1,1};
+                path->VertexCount = 1;
+            }
+        }
+#endif
         if (result.Valid && params.Indirect.MaxBounces != 0)
         {
             result.Valid = 1;
@@ -275,6 +335,9 @@ namespace HybridIndirect
             const bool sampleDirectional = HasDirectionalIrradiance() || params.IndirectDebug;
             for (unsigned int sampleIndex = 0; sampleIndex < params.Indirect.SamplesPerPixel; ++sampleIndex)
             {
+#ifdef RECORD_CAMERA_SUBPATH
+                const bool recordSample = path && sampleIndex == path->SampleIndex;
+#endif
                 debug = {};
                 Vector3 position = {a.Position.X,a.Position.Y,a.Position.Z};
                 Vector3 ng = nA, ns = nA, wo = woA;
@@ -284,10 +347,16 @@ namespace HybridIndirect
                 for (unsigned int bounce = 0; bounce < params.Indirect.MaxBounces; ++bounce)
                 {
                     const auto sample = SampleVertex(i,sampleIndex,bounce,bsdf,ns,wo,frontFace);
+#ifdef RECORD_CAMERA_SUBPATH
+                    if (recordSample) RecordScatter(path->Vertices[bounce],sample);
+#endif
                     if (sample.Measure == SampleMeasure::Invalid) break;
                     const auto d = sample.Direction;
                     const auto sideNormal = sample.Event == ScatterEvent::Transmission ? Scale(ng,-1) : ng;
                     if (Dot(sideNormal,d) <= 0) break;
+#ifdef RECORD_CAMERA_SUBPATH
+                    if (recordSample && bounce != 0) RecordReverse(path->Vertices[bounce],bsdf,ns,wo,sample);
+#endif
                     throughput = {throughput.X*sample.Weight.X,throughput.Y*sample.Weight.Y,
                         throughput.Z*sample.Weight.Z};
                     const float3 origin = Offset(position,sideNormal,settings.NormalOffset);
@@ -303,6 +372,9 @@ namespace HybridIndirect
                         0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
                     const SurfaceHit hit = blocker ? params.QueryHits[i] : SurfaceHit{};
                     if (record) debug.Hit = hit;
+#ifdef RECORD_CAMERA_SUBPATH
+                    if (recordSample && hit.Valid) RecordHit(path->Vertices[path->VertexCount++],hit,d,throughput);
+#endif
                     if (!hit.Valid || (!hit.FrontFace && !hit.TwoSided)) break;
                     frontFace = hit.FrontFace != 0;
                     position = {hit.PositionX,hit.PositionY,hit.PositionZ};

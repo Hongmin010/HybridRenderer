@@ -90,14 +90,14 @@ CudaDepthPositionReader::~CudaDepthPositionReader()
 
 void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *depth,
     ID3D12Resource *normal, ID3D12Resource *albedo, bool enableReadback, ID3D12Resource *objectKey,
-    DepthEncoding encoding)
+    DepthEncoding encoding, ID3D12Resource *primitiveKey)
 {
     if (mDepth) throw std::runtime_error("CudaDepthPositionReader is already initialized.");
     const auto desc = depth->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != DXGI_FORMAT_R32_FLOAT ||
         desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
         throw std::runtime_error("Position reader requires a single-mip R32_FLOAT 2D render target.");
-    if ((normal == nullptr) != (albedo == nullptr) || (objectKey && !normal))
+    if ((normal == nullptr) != (albedo == nullptr) || (objectKey && !normal) || (primitiveKey && !objectKey))
         throw std::runtime_error("Pass both Normal and Albedo for surface inputs.");
     const CUdevice cudaDevice = FindCudaDevice(device);
     mDepth = depth;
@@ -145,11 +145,13 @@ void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *d
     if (normal && albedo)
     {
         const size_t pixels = static_cast<size_t>(mWidth)*mHeight;
-        ID3D12Resource *textures[] = {normal, albedo, objectKey};
-        const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT};
-        const CUarray_format cudaFormats[] = {CU_AD_FORMAT_HALF, CU_AD_FORMAT_UNSIGNED_INT8, CU_AD_FORMAT_UNSIGNED_INT32};
-        const size_t bytesPerPixel[] = {8, 4, 4};
-        mSurfaceTextureCount = objectKey ? SurfaceTextureSlots : SurfaceTextureSlots-1;
+        ID3D12Resource *textures[] = {normal, albedo, objectKey, primitiveKey};
+        const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT};
+        const CUarray_format cudaFormats[] = {CU_AD_FORMAT_HALF, CU_AD_FORMAT_UNSIGNED_INT8,
+            CU_AD_FORMAT_UNSIGNED_INT32, CU_AD_FORMAT_UNSIGNED_INT32};
+        const size_t bytesPerPixel[] = {8, 4, 4, 4};
+        mSurfaceTextureCount = 2 + (objectKey != nullptr) + (primitiveKey != nullptr);
         for (size_t i = 0; i < mSurfaceTextureCount; ++i)
         {
             const auto textureDesc = textures[i]->GetDesc();
@@ -172,7 +174,7 @@ void CudaDepthPositionReader::Initialize(ID3D12Device *device, ID3D12Resource *d
             textureMapping.arrayDesc.Width = mWidth;
             textureMapping.arrayDesc.Height = mHeight;
             textureMapping.arrayDesc.Format = cudaFormats[i];
-            textureMapping.arrayDesc.NumChannels = i == 2 ? 1 : 4;
+            textureMapping.arrayDesc.NumChannels = i >= 2 ? 1 : 4;
             textureMapping.arrayDesc.Flags = CUDA_ARRAY3D_COLOR_ATTACHMENT;
             textureMapping.numLevels = 1;
             CheckCuda(cuExternalMemoryGetMappedMipmappedArray(&mSurfaceMipmaps[i], mSurfaceMemory[i],
@@ -231,7 +233,7 @@ void CudaDepthPositionReader::Enqueue(ID3D12CommandQueue *queue, UINT64 value, c
     const size_t pixels = static_cast<size_t>(mWidth)*mHeight;
     if (mSurfaceKernel)
     {
-        const size_t bytesPerPixel[] = {8, 4, 4};
+        const size_t bytesPerPixel[] = {8, 4, 4, 4};
         for (size_t i = 0; i < mSurfaceTextureCount; ++i)
         {
             CUDA_MEMCPY2D textureCopy = {};

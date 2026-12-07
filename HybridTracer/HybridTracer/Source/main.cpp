@@ -9,7 +9,7 @@ int wmain(int argc, wchar_t **argv)
 {
     try
     {
-        bool smoke=false,profile=false,accumulation=true;
+        bool smoke=false,profile=false,accumulation=true,bdpt=false;
         unsigned int maxIndirectBounces=DefaultIndirectBounces;
         std::filesystem::path sceneFile;
 #ifndef HYBRIDTRACER_HAS_HYBRID_RENDERER
@@ -20,6 +20,7 @@ int wmain(int argc, wchar_t **argv)
             const std::wstring flag=argv[i];
             if (flag==L"--smoke-test") smoke=true;
             else if (flag==L"--profile") profile=true;
+            else if (flag==L"--bdpt") bdpt=true;
             else if (flag==L"--no-accumulation") accumulation=false;
             else if (flag==L"--scene")
             {
@@ -34,10 +35,10 @@ int wmain(int argc, wchar_t **argv)
                 hasBounceOption=true;
 #endif
             }
-            else throw std::runtime_error("Usage: HybridTracer [--scene path.xml] [--bounces 0..8] [--profile] [--no-accumulation] [--smoke-test]");
+            else throw std::runtime_error("Usage: HybridTracer [--scene path.xml] [--bounces 0..8] [--bdpt] [--profile] [--no-accumulation] [--smoke-test]");
         }
 #ifndef HYBRIDTRACER_HAS_HYBRID_RENDERER
-        if (profile || !accumulation || hasBounceOption)
+        if (profile || !accumulation || hasBounceOption || bdpt)
             throw std::runtime_error("Profiling, accumulation and bounce controls require HYBRIDTRACER_ENABLE_HYBRID_RENDERER=ON.");
 #endif
         if (smoke)
@@ -46,7 +47,7 @@ int wmain(int argc, wchar_t **argv)
             if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
         }
         Application app;
-        return app.Run(smoke,profile,accumulation,maxIndirectBounces,sceneFile);
+        return app.Run(smoke,profile,accumulation,maxIndirectBounces,sceneFile,bdpt);
     }
     catch (const std::exception &error)
     {

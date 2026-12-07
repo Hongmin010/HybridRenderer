@@ -22,15 +22,19 @@ public:
 
     void Initialize(CUcontext context, CUstream stream, const OptixSceneGAS &gas,
         unsigned int width, unsigned int height, bool enableIndirect = false, bool enableDiagnostics = false,
-        const std::vector<SceneLight> &additionalLights = {});
+        const std::vector<SceneLight> &additionalLights = {}, bool enableCameraSubpath = false, bool bdpt = false);
     // Enqueues on the SAME stream as SurfaceInput production. Does not wait on the CPU.
     // Input stays alive until this stream completes. Finish prior launch before reuse.
     void Launch(CUdeviceptr surfaces, const ShadowSettings &settings);
     void SetTimingEvents(const CudaTimingEvents *timing) { mTiming=timing; }
     // Primary shadow and direct/indirect light transport in one launch.
-    void LaunchIndirect(CUdeviceptr surfaces, const ShadowSettings &settings, const IndirectSettings &indirect);
+    void LaunchIndirect(CUdeviceptr surfaces, const ShadowSettings &settings, const IndirectSettings &indirect,
+        const CameraSubpathTarget *cameraSubpath = nullptr, CUdeviceptr primitiveKeys = 0);
     CUdeviceptr GetDeviceIndirect() const { return mIndirect; }
     CUdeviceptr GetDeviceIndirectDebug() const { return mIndirectDebug; }
+    CUdeviceptr GetDeviceCameraSubpath() const { return mCameraSubpath; }
+    CUdeviceptr GetDeviceLightSubpath() const { return mLightSubpath; }
+    BdptConnectionSet ReadBdptConnections(const ShadowSettings &settings, HybridBSDF::Vector3 rasterNormal);
     unsigned int GetLightingPlaneCount() const { return mAdditionalLightCount ? MixedLightingPlanes : DirectionalLightingPlanes; }
     size_t GetIndirectBytes() const
     { return static_cast<size_t>(mWidth)*mHeight*GetLightingPlaneCount()*sizeof(IndirectLighting); }
@@ -51,7 +55,11 @@ private:
     OptixShaderBindingTable mSbt = {};
     CUdeviceptr mParams = 0, mOutput = 0;
     CUdeviceptr mMaterials = 0;
+    CUdeviceptr mPrimaryGeometry = 0;
     CUdeviceptr mIndirect = 0, mIndirectHits = 0, mIndirectDebug = 0;
+    CUdeviceptr mCameraSubpath = 0;
+    CUdeviceptr mLightSubpath = 0;
+    CUdeviceptr mBdptConnections = 0;
     OptixTraceLaunchParams *mHostParams = nullptr;
     size_t mOutputBytes = 0;
     unsigned int mWidth = 0, mHeight = 0;

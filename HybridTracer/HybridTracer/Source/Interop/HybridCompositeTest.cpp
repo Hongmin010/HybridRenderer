@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
+#include <optional>
 #include <set>
 #include <type_traits>
 #include <vector>
@@ -122,6 +124,205 @@ namespace
     {
         out << '[' << value.x << ',' << value.y << ',' << value.z << ']';
     }
+    void WriteSubpathVector(std::ostream &out, HybridBSDF::Vector3 value)
+    {
+        WriteVector(out,XMFLOAT3{value.X,value.Y,value.Z});
+    }
+    UINT ReadCoordinate(const wchar_t *value)
+    {
+        const std::wstring text = value;
+        if (text.empty() || text.find_first_not_of(L"0123456789") != std::wstring::npos)
+            throw std::invalid_argument("Camera subpath coordinates and sample index must be unsigned integers.");
+        const auto n = std::stoull(text);
+        if (n > std::numeric_limits<UINT>::max()) throw std::out_of_range("Camera subpath index is too large.");
+        return static_cast<UINT>(n);
+    }
+    HybridBSDF::Vector3 RasterGeometricNormal(const Scene &scene, UINT materialIndex, UINT primitiveIndex)
+    {
+        // The raster pass issues one indexed triangle-list draw per object, in the same order as GAS.
+        const auto &object = scene.GetObjects().at(materialIndex);
+        const auto &indices = object.MeshData->GetIndices();
+        const auto &verts = object.MeshData->GetVertices();
+        const auto world = object.ObjectTransform.GetWorldMatrix();
+        const auto firstIndex = size_t(primitiveIndex)*3;
+        const auto position = [&](size_t corner)
+        {
+            return XMVector3TransformCoord(XMLoadFloat3(&verts.at(indices.at(firstIndex+corner)).Position),world);
+        };
+        const auto a = position(0);
+        const auto normal = XMVector3Normalize(XMVector3Cross(XMVectorSubtract(position(1),a),XMVectorSubtract(position(2),a)));
+        XMFLOAT3 value;
+        XMStoreFloat3(&value,normal);
+        return {value.x,value.y,value.z};
+    }
+    void WritePathPdf(std::ostream &out, const SubpathVertex &source, const SubpathVertex &target,
+        float pdf, HybridBSDF::SampleMeasure measure)
+    {
+        using HybridBSDF::SampleMeasure;
+        if (measure == SampleMeasure::Invalid)
+        {
+            out << "null";
+            return;
+        }
+        const bool discrete = measure == SampleMeasure::Discrete;
+        out << "{\"measure\": \"" << (discrete ? "discrete" : "solidAngle") << "\", \"pdf\": " << pdf << ", \"areaPdf\": ";
+        // Convert using the unoffset surface positions and the receiver's geometric normal.
+        const double x = double(target.Position.X)-source.Position.X;
+        const double y = double(target.Position.Y)-source.Position.Y;
+        const double z = double(target.Position.Z)-source.Position.Z;
+        const double distanceSquared = x*x+y*y+z*z;
+        if (!discrete && distanceSquared > 0)
+        {
+            const auto &n = target.GeometricNormal;
+            out << pdf*std::abs(n.X*x+n.Y*y+n.Z*z)/(distanceSquared*std::sqrt(distanceSquared));
+        }
+        else out << "null";
+        out << '}';
+    }
+    void WriteSubpathEdge(std::ostream &out, const SubpathVertex &a, const SubpathVertex &b, bool reverseSupported = true)
+    {
+        out << "{\"forward\": ";
+        WritePathPdf(out,a,b,a.SamplePdf,a.Measure);
+        out << ", \"reverse\": ";
+        WritePathPdf(out,b,a,b.ReversePdf,reverseSupported ? b.ReverseMeasure : HybridBSDF::SampleMeasure::Invalid);
+        out << '}';
+    }
+    void WriteSubpathVertices(std::ostream &out, const SubpathVertex *vertices, UINT count)
+    {
+        out << '[';
+        for (UINT i = 0; i < count; ++i)
+        {
+            const auto &v = vertices[i];
+            const bool sampled = v.Measure != HybridBSDF::SampleMeasure::Invalid;
+            const bool delta = v.Measure == HybridBSDF::SampleMeasure::Discrete;
+            if (i) out << ',';
+            out << "\n    {\n      \"position\": "; WriteSubpathVector(out,v.Position);
+            out << ",\n      \"geometricNormal\": "; WriteSubpathVector(out,v.GeometricNormal);
+            out << ",\n      \"shadingNormal\": "; WriteSubpathVector(out,v.ShadingNormal);
+            out << ",\n      \"directionToPrevious\": "; WriteSubpathVector(out,v.DirectionToPrevious);
+            out << ",\n      \"throughput\": "; WriteSubpathVector(out,v.Throughput);
+            out << ",\n      \"materialIndex\": " << v.MaterialIndex << ",\n      \"primitiveIndex\": " << v.PrimitiveIndex;
+            out << ",\n      \"frontFace\": " << (v.FrontFace ? "true" : "false");
+            out << ",\n      \"sampleDirection\": "; if (sampled) WriteSubpathVector(out,v.SampleDirection); else out << "null";
+            out << ",\n      \"samplePdf\": "; if (sampled) out << v.SamplePdf; else out << "null";
+            out << ",\n      \"pdfMeasure\": "; if (sampled) out << (delta ? "\"discrete\"" : "\"solidAngle\""); else out << "null";
+            out << ",\n      \"delta\": " << (sampled ? (delta ? "true" : "false") : "null");
+            out << ",\n      \"scatterEvent\": ";
+            if (sampled) out << (v.Event == HybridBSDF::ScatterEvent::Transmission ? "\"transmission\"" : "\"reflection\"");
+            else out << "null";
+            out << "\n    }";
+        }
+        out << (count ? "\n  ]" : "]");
+    }
+    void SaveCameraSubpath(CameraSubpath &path, UINT primitiveKey, const CameraSubpathTarget &target, const Scene &scene)
+    {
+        if (path.VertexCount > std::size(path.Vertices) || path.SampleIndex != target.SampleIndex ||
+            (path.VertexCount == 0) != (primitiveKey == 0))
+            throw std::runtime_error("Raster and camera subpath capture disagree.");
+        if (path.VertexCount)
+        {
+            auto &a = path.Vertices[0];
+            a.PrimitiveIndex = primitiveKey-1;
+            a.GeometricNormal = RasterGeometricNormal(scene,a.MaterialIndex,a.PrimitiveIndex);
+        }
+        std::ofstream out("CameraSubpath.json");
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<float>::max_digits10);
+        out << "{\n  \"pixel\": [" << target.X << ", " << target.Y << "],\n  \"sampleIndex\": " << path.SampleIndex
+            << ",\n  \"seed\": " << path.Seed << ",\n  \"maxBounces\": " << path.MaxBounces
+            << ",\n  \"vertexCount\": " << path.VertexCount << ",\n  \"vertices\": ";
+        WriteSubpathVertices(out,path.Vertices,path.VertexCount);
+        out << ",\n  \"edgeAB\": ";
+        if (path.VertexCount > 1) WriteSubpathEdge(out,path.Vertices[0],path.Vertices[1]);
+        else out << "null";
+        out << ",\n  \"edges\": [";
+        for (UINT i = 1; i < path.VertexCount; ++i)
+        {
+            if (i > 1) out << ',';
+            out << "\n    ";
+            WriteSubpathEdge(out,path.Vertices[i-1],path.Vertices[i]);
+        }
+        out << (path.VertexCount > 1 ? "\n  ]\n}\n" : "]\n}\n");
+        out.close();
+        if (!out) throw std::runtime_error("Cannot write CameraSubpath.json.");
+    }
+    void SaveLightSubpath(const LightSubpath &path, const CameraSubpathTarget &target, UINT seed)
+    {
+        if (path.SurfaceCount > std::size(path.Surfaces) || path.ScatterCount > LightSubpathMaxScatters)
+            throw std::runtime_error("Invalid light subpath capture.");
+        std::ofstream out("LightSubpath.json");
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<float>::max_digits10);
+        const auto &emitter = path.Emitter;
+        const bool rectangle = emitter.Kind == TraceLightKind::Rectangle;
+        out << "{\n  \"pixel\": [" << target.X << ", " << target.Y << "],\n  \"sampleIndex\": " << target.SampleIndex
+            << ",\n  \"seed\": " << seed << ",\n  \"maxSurfaceScatters\": " << LightSubpathMaxScatters
+            << ",\n  \"surfaceScatters\": " << path.ScatterCount << ",\n  \"surfaceVertexCount\": " << path.SurfaceCount << ",\n  \"emitter\": ";
+        if (emitter.SelectionPdf > 0)
+        {
+            out << "{\n    \"lightIndex\": " << emitter.LightIndex << ",\n    \"kind\": \"" << (rectangle ? "rectangle" : "point")
+                << "\",\n    \"position\": "; WriteSubpathVector(out,emitter.Position);
+            out << ",\n    \"geometricNormal\": "; if (rectangle) WriteSubpathVector(out,emitter.Normal); else out << "null";
+            out << ",\n    \"sampleDirection\": "; WriteSubpathVector(out,emitter.Direction);
+            out << ",\n    \"throughput\": "; WriteSubpathVector(out,emitter.Throughput);
+            out << ",\n    \"selectionPdf\": " << emitter.SelectionPdf << ",\n    \"positionPdf\": " << emitter.PositionPdf
+                << ",\n    \"positionMeasure\": \"" << (rectangle ? "area" : "discrete")
+                << "\",\n    \"directionPdf\": " << emitter.DirectionPdf << "\n  }";
+        }
+        else out << "null";
+        out << ",\n  \"surfaceVertices\": ";
+        WriteSubpathVertices(out,path.Surfaces,path.SurfaceCount);
+        out << ",\n  \"edges\": [";
+        if (path.SurfaceCount)
+        {
+            SubpathVertex source = {};
+            source.Position = emitter.Position;
+            source.GeometricNormal = emitter.Normal;
+            source.SamplePdf = emitter.DirectionPdf;
+            source.Measure = HybridBSDF::SampleMeasure::SolidAngle;
+            out << "\n    ";
+            WriteSubpathEdge(out,source,path.Surfaces[0],rectangle);
+            for (UINT i = 1; i < path.SurfaceCount; ++i)
+            {
+                out << ",\n    ";
+                WriteSubpathEdge(out,path.Surfaces[i-1],path.Surfaces[i]);
+            }
+        }
+        out << (path.SurfaceCount ? "\n  ]\n}\n" : "]\n}\n");
+        out.close();
+        if (!out) throw std::runtime_error("Cannot write LightSubpath.json.");
+    }
+    void SaveBdptConnections(const BdptConnectionSet &result, const CameraSubpathTarget &target, UINT seed)
+    {
+        if (result.Count > std::size(result.Connections)) throw std::runtime_error("Invalid BDPT connection capture.");
+        std::ofstream out("BdptConnections.json");
+        out.imbue(std::locale::classic());
+        out << std::setprecision(std::numeric_limits<double>::max_digits10);
+        out << "{\n  \"pixel\": [" << target.X << ", " << target.Y << "],\n  \"sampleIndex\": " << target.SampleIndex
+            << ",\n  \"seed\": " << seed << ",\n  \"misHeuristic\": \"balance\",\n  \"sum\": ";
+        WriteSubpathVector(out,result.Sum);
+        out << ",\n  \"connections\": [";
+        for (UINT i = 0; i < result.Count; ++i)
+        {
+            const auto &c = result.Connections[i];
+            const char *status = c.State == BdptConnectionState::Visible ? "visible" :
+                c.State == BdptConnectionState::Occluded ? "occluded" : "infeasible";
+            if (i) out << ',';
+            out << "\n    {\"s\": " << c.S << ", \"t\": " << c.T << ", \"status\": \"" << status
+                << "\", \"misWeight\": " << c.MisWeight << ", \"strategyPdfsByS\": [";
+            for (UINT s = 0; s < std::size(c.StrategyPdfs); ++s)
+            {
+                if (s) out << ',';
+                out << c.StrategyPdfs[s];
+            }
+            out << "], \"unweighted\": "; WriteSubpathVector(out,c.Unweighted);
+            out << ", \"weighted\": "; WriteSubpathVector(out,c.Weighted);
+            out << '}';
+        }
+        out << (result.Count ? "\n  ]\n}\n" : "]\n}\n");
+        out.close();
+        if (!out) throw std::runtime_error("Cannot write BdptConnections.json.");
+    }
     void WriteMatrix(std::ostream &out, FXMMATRIX value)
     {
         XMFLOAT4X4 matrix;
@@ -173,7 +374,7 @@ namespace
     }
     void SaveComparisonScene(UINT width, UINT height, UINT spp, UINT seed, UINT maxIndirectBounces,
         const Scene &scene, const Camera &camera, const DirectionalLight &light,
-        const std::vector<float> &depth, const std::vector<uint8_t> &albedo)
+        const std::vector<float> &depth, const std::vector<uint8_t> &albedo, bool accumulated, bool bdpt)
     {
         std::ofstream out("CompositeScene.json");
         out << std::setprecision(std::numeric_limits<float>::max_digits10)
@@ -182,6 +383,7 @@ namespace
         // The original scene format implied one indirect bounce.
         if (maxIndirectBounces != DefaultIndirectBounces)
             out << ", \"max_indirect_bounces\":" << maxIndirectBounces;
+        if (bdpt) out << ", \"integrator\":\"bdpt\", \"light_max_scatters\":" << LightSubpathMaxScatters;
         out << ",\n  \"inverse_view_projection\":";
         WriteMatrix(out,XMMatrixInverse(nullptr,camera.GetView()*camera.GetProjection()));
         out << ",\n  \"direction_to_light\":";
@@ -190,7 +392,7 @@ namespace
         WriteVector(out,{light.Color.x*light.Intensity,light.Color.y*light.Intensity,light.Color.z*light.Intensity});
         if (!scene.GetAdditionalLights().empty())
         {
-            out << ",\n  \"frame_accumulation\":false,\n  \"lights\":[";
+            out << ",\n  \"frame_accumulation\":" << (accumulated ? "true" : "false") << ",\n  \"lights\":[";
             bool separate = light.Intensity > 0;
             if (separate) WriteLight(out,light);
             for (const auto &extra : scene.GetAdditionalLights())
@@ -387,8 +589,14 @@ namespace
             if (message->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) throw std::runtime_error(message->pDescription);
         }
     }
+    struct RenderSeries
+    {
+        UINT Frames = 1, Spp = 1, Seed = 12345, Warmup = 2;
+        bool Enabled = false, Bdpt = false;
+    };
+
     void Run(bool fullResolution, bool captures, bool profile, bool linearComparison, UINT maxIndirectBounces,
-        const std::filesystem::path &sceneFile)
+        const std::filesystem::path &sceneFile, const std::optional<CameraSubpathTarget> &cameraSubpath, const RenderSeries &series)
     {
         DX12Context dx;
         dx.InitializeHeadless();
@@ -405,9 +613,15 @@ namespace
         }
         const UINT width = sceneCamera ? sceneCamera->Width : fullResolution ? 1280 : 321;
         const UINT height = sceneCamera ? sceneCamera->Height : fullResolution ? 720 : 181;
+        const UINT spp = series.Enabled ? series.Spp : captures || linearComparison ? 32u : 4u;
+        if (cameraSubpath && (cameraSubpath->X >= width || cameraSubpath->Y >= height || cameraSubpath->SampleIndex >= spp))
+            throw std::invalid_argument("Selected camera subpath is outside the image or sample range.");
         const bool additional = !scene.GetAdditionalLights().empty();
         HybridFramePipeline pipeline;
-        pipeline.Initialize(device,queue,DXGI_FORMAT_R8G8B8A8_UNORM,width,height,2,scene,profile,additional && !linearComparison);
+        pipeline.Initialize(device,queue,DXGI_FORMAT_R8G8B8A8_UNORM,width,height,2,scene,profile || series.Enabled,
+            series.Enabled ? series.Frames > 1 : additional && !linearComparison,cameraSubpath,series.Bdpt);
+        std::optional<FrameTimingLog> seriesLog;
+        if (series.Enabled) seriesLog.emplace("RenderFrames.csv");
         D3D12_HEAP_PROPERTIES heap = {};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc = {};
@@ -445,6 +659,8 @@ namespace
         std::array<TextureReadback,5> readbacks;
         ID3D12Resource *textures[] = {pipeline.GetAlbedo(),pipeline.GetNormal(),pipeline.GetDepth(),pipeline.GetHDR(),output.Get()};
         for (size_t i = 0; i < readbacks.size(); ++i) readbacks[i].Initialize(device,textures[i]);
+        TextureReadback primitiveReadback;
+        if (cameraSubpath) primitiveReadback.Initialize(device,pipeline.GetRasterPrimitiveKeys());
         const size_t pixels = static_cast<size_t>(width)*height;
         const size_t shadowBytes = pixels*sizeof(ShadowResult);
         auto shadowReadback = Buffer(device,shadowBytes);
@@ -458,14 +674,18 @@ namespace
         Camera camera;
         const HybridView views[] = {HybridView::Lit,HybridView::Unshadowed,HybridView::Shadow,HybridView::Albedo,
             HybridView::Normal,HybridView::Depth,HybridView::Lit,HybridView::Lit,HybridView::Direct,HybridView::Indirect};
-        constexpr UINT seed = 12345;
-        const UINT spp = captures || linearComparison ? 32u : 4u;
+        const UINT seed = series.Enabled ? series.Seed : 12345;
         const bool captureAndDebugViews = !linearComparison || captures;
         const bool checkFixture = captureAndDebugViews && !sceneCamera;
-        const UINT frameCount = static_cast<UINT>(std::size(views));
-        for (UINT frame = captureAndDebugViews ? 0 : frameCount-1; frame < frameCount; ++frame)
+        const UINT frameCount = series.Enabled ? series.Frames+series.Warmup : static_cast<UINT>(std::size(views));
+        for (UINT frame = series.Enabled || captureAndDebugViews ? 0 : frameCount-1; frame < frameCount; ++frame)
         {
-            const bool alternate = !sceneCamera && frame >= 3 && frame <= 7 && frame%2;
+            const bool alternate = !series.Enabled && !sceneCamera && frame >= 3 && frame <= 7 && frame%2;
+            const auto view = series.Enabled ? HybridView::Indirect : views[frame];
+            const bool finalFrame = frame+1 == frameCount;
+            const bool warmup = series.Enabled && frame < series.Warmup;
+            const UINT measuredFrame = series.Enabled && !warmup ? frame-series.Warmup : 0;
+            if (series.Enabled && series.Warmup && frame == series.Warmup) pipeline.ResetAccumulation();
             if (sceneCamera) sceneCamera->Apply(camera,width,height);
             else
             {
@@ -474,9 +694,9 @@ namespace
             }
             auto light = scene.GetDirectionalLight();
             if (alternate) light.Direction = {0.7f,1.0f,0.2f};
-            if (!sceneCamera && frame == 6) { light.Intensity = 4*XM_PI; light.Color = {1.2f,0.5f,0.3f}; }
-            if (!sceneCamera && frame == 7) { light.Intensity = 0.001f; }
-            const float exposure = sceneCamera ? 1.0f : frame == 6 ? 0.35f : frame == 7 ? 2.0f : 1.0f;
+            if (!series.Enabled && !sceneCamera && frame == 6) { light.Intensity = 4*XM_PI; light.Color = {1.2f,0.5f,0.3f}; }
+            if (!series.Enabled && !sceneCamera && frame == 7) { light.Intensity = 0.001f; }
+            const float exposure = series.Enabled || sceneCamera ? 1.0f : frame == 6 ? 0.35f : frame == 7 ? 2.0f : 1.0f;
             for (size_t i = 0; i < lists.size(); ++i)
             {
                 CheckHR(allocators[i]->Reset(),"Reset(allocator)");
@@ -486,35 +706,46 @@ namespace
             CheckHR(lists[0]->Close(),"Close(raster)");
             ID3D12CommandList *raster[] = {lists[0].Get()};
             queue->ExecuteCommandLists(1,raster);
-            pipeline.EnqueueTrace(camera,light,spp,seed,maxIndirectBounces);
-            pipeline.RecordComposite(lists[1].Get(),rtv,views[frame],exposure);
-            lists[1]->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
-            for (auto &readback : readbacks) readback.Copy(lists[1].Get());
-            Transition(lists[1].Get(),pipeline.GetSharedShadow(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
-            lists[1]->CopyBufferRegion(shadowReadback.Get(),0,pipeline.GetSharedShadow(),0,shadowBytes);
-            Transition(lists[1].Get(),pipeline.GetSharedShadow(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-            Transition(lists[1].Get(),pipeline.GetSharedIndirect(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
-            lists[1]->CopyBufferRegion(indirectReadback.Get(),0,pipeline.GetSharedIndirect(),0,indirectBytes);
-            Transition(lists[1].Get(),pipeline.GetSharedIndirect(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+            pipeline.EnqueueTrace(camera,light,spp,warmup ? frame+1 : seed+measuredFrame,maxIndirectBounces);
+            pipeline.RecordComposite(lists[1].Get(),rtv,view,exposure);
+            if (!series.Enabled || finalFrame)
+            {
+                lists[1]->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+                for (auto &readback : readbacks) readback.Copy(lists[1].Get());
+                if (cameraSubpath && finalFrame) primitiveReadback.Copy(lists[1].Get());
+                Transition(lists[1].Get(),pipeline.GetSharedShadow(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                lists[1]->CopyBufferRegion(shadowReadback.Get(),0,pipeline.GetSharedShadow(),0,shadowBytes);
+                Transition(lists[1].Get(),pipeline.GetSharedShadow(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+                Transition(lists[1].Get(),pipeline.GetSharedIndirect(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                lists[1]->CopyBufferRegion(indirectReadback.Get(),0,pipeline.GetSharedIndirect(),0,indirectBytes);
+                Transition(lists[1].Get(),pipeline.GetSharedIndirect(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+            }
             CheckHR(lists[1]->Close(),"Close(composite/readback)");
             ID3D12CommandList *compose[] = {lists[1].Get()};
             queue->ExecuteCommandLists(1,compose);
             pipeline.WaitForIdle();
-            if (profile)
+            if (profile || series.Enabled)
             {
                 pipeline.CollectTimings();
                 const auto timing=pipeline.TakeCompletedTiming();
                 if (!timing || timing->Frame!=UINT64(frame)+1 || timing->Spp!=spp ||
-                    timing->View!=static_cast<UINT>(views[frame]) || timing->Width!=width || timing->Height!=height)
+                    timing->View!=static_cast<UINT>(view) || timing->Width!=width || timing->Height!=height)
                     throw std::runtime_error("Missing/stale profiling frame or wrong metadata.");
                 const auto &r=*timing;
                 if (r.At(FrameMetric::Raster)<=0 || r.At(FrameMetric::OptixTrace)<=0 || r.At(FrameMetric::GpuSpan)<=0 ||
                     std::abs(r.At(FrameMetric::SurfaceInput)-r.At(FrameMetric::SurfaceCopies)-r.At(FrameMetric::SurfaceKernels))>0.00001 ||
                     r.At(FrameMetric::GpuSpan)+1e-8 < r.At(FrameMetric::Raster)+r.At(FrameMetric::Composite)+r.At(FrameMetric::ToneMap)+r.At(FrameMetric::DebugView))
                     throw std::runtime_error("GPU timestamp durations/partitions are inconsistent.");
-                std::cout<<"PASS: timing frame "<<r.Frame<<": GPU span="<<r.At(FrameMetric::GpuSpan)
+                if (seriesLog && !warmup)
+                {
+                    if (series.Frames > 1 && r.HistorySamples != UINT64(measuredFrame+1)*spp)
+                        throw std::runtime_error("Series accumulation did not preserve all rendered samples.");
+                    seriesLog->Add(r);
+                }
+                else if (profile) std::cout<<"PASS: timing frame "<<r.Frame<<": GPU span="<<r.At(FrameMetric::GpuSpan)
                     <<" ms, trace="<<r.At(FrameMetric::OptixTrace)<<" ms; timestamps and metadata valid.\n";
             }
+            if (series.Enabled && !finalFrame) continue;
             CheckCuda(cuCtxSetCurrent(pipeline.GetCudaContext()),"cuCtxSetCurrent(validation)");
             CheckCuda(cuMemcpyDtoH(cudaShadow.data(),pipeline.GetDeviceShadow(),shadowBytes),"cuMemcpyDtoH(shadow diagnostic)");
             CheckCuda(cuMemcpyDtoH(surfaces.data(),pipeline.GetDeviceSurfaces(),pixels*sizeof(SurfaceInput)),"cuMemcpyDtoH(surface diagnostic)");
@@ -557,7 +788,7 @@ namespace
             const auto hdr = readbacks[3].Read<uint16_t>();
             const auto display = readbacks[4].Read<uint8_t>();
             ValidateColor(albedo,normal,depth,hdr,display,dxShadow,dxIndirect,
-                views[frame],exposure,width,height,frame,maxIndirectBounces,checkFixture);
+                view,exposure,width,height,frame,maxIndirectBounces,checkFixture);
             if (frame == 0) firstLit = display;
             if (frame == 1) firstUnshadowed = display;
             if (captures && (frame < 3 || frame >= 8))
@@ -565,8 +796,20 @@ namespace
                 const wchar_t *names[] = {L"HybridGI.bmp",L"HybridUnshadowed.bmp",L"HybridVisibility.bmp",L"HybridDirect.bmp",L"HybridIndirect.bmp"};
                 SaveBMP(std::filesystem::current_path()/names[frame < 3 ? frame : frame-5],display,width,height);
             }
-            if (linearComparison && frame+1 == std::size(views))
+            if (linearComparison && finalFrame)
             {
+                if (cameraSubpath)
+                {
+                    CameraSubpath path = {};
+                    CheckCuda(cuMemcpyDtoH(&path,pipeline.GetDeviceCameraSubpath(),sizeof(path)),"cuMemcpyDtoH(camera subpath)");
+                    const auto pixel = size_t(cameraSubpath->Y)*width + cameraSubpath->X;
+                    SaveCameraSubpath(path,primitiveReadback.Read<UINT>().at(pixel),*cameraSubpath,scene);
+                    LightSubpath light = {};
+                    CheckCuda(cuMemcpyDtoH(&light,pipeline.GetDeviceLightSubpath(),sizeof(light)),"cuMemcpyDtoH(light subpath)");
+                    SaveLightSubpath(light,*cameraSubpath,path.Seed);
+                    SaveBdptConnections(pipeline.ReadBdptConnections(path.Vertices[0].GeometricNormal),*cameraSubpath,path.Seed);
+                    std::cout << "Saved CameraSubpath.json, LightSubpath.json and BdptConnections.json for the selected pixel and sample.\n";
+                }
                 // The final frame is Indirect. Reuse its raster and OptiX outputs for both draws.
                 const auto captureView = [&](HybridView view)
                 {
@@ -585,8 +828,10 @@ namespace
                 const auto direct = captureView(HybridView::Direct);
                 const auto both = captureView(HybridView::Lit);
                 CheckMessages(device);
-                SaveLinearComparison(width,height,spp,seed,depth,direct,hdr,both);
-                SaveComparisonScene(width,height,spp,seed,maxIndirectBounces,scene,camera,pipeline.GetFrameLight(),depth,albedo);
+                const UINT totalSpp = series.Enabled ? series.Frames*spp : spp;
+                SaveLinearComparison(width,height,totalSpp,seed,depth,direct,hdr,both);
+                SaveComparisonScene(width,height,totalSpp,seed,maxIndirectBounces,scene,camera,pipeline.GetFrameLight(),depth,albedo,
+                    series.Enabled && series.Frames > 1,series.Bdpt);
                 std::cout << "Saved CompositeLinear.bin and CompositeScene.json for the same frame.\n";
             }
         }
@@ -620,7 +865,9 @@ int wmain(int argc, wchar_t **argv)
     try
     {
         bool full = false, captures = false, profile = false, linearComparison = false;
+        RenderSeries series;
         UINT maxIndirectBounces = DefaultIndirectBounces;
+        std::optional<CameraSubpathTarget> cameraSubpath;
         std::filesystem::path sceneFile;
         for (int i = 1; i < argc; ++i)
         {
@@ -629,6 +876,24 @@ int wmain(int argc, wchar_t **argv)
             else if (argument == L"--captures") captures = true;
             else if (argument == L"--profile") profile = true;
             else if (argument == L"--linear-comparison") linearComparison = true;
+            else if (argument == L"--bdpt") series.Enabled = series.Bdpt = true;
+            else if (argument == L"--frames" || argument == L"--spp" || argument == L"--seed" || argument == L"--warmup")
+            {
+                if (++i >= argc) throw std::invalid_argument("Render series options require an integer value.");
+                const UINT value = ReadCoordinate(argv[i]);
+                if (argument == L"--frames") series.Frames = value;
+                else if (argument == L"--spp") series.Spp = value;
+                else if (argument == L"--seed") series.Seed = value;
+                else series.Warmup = value;
+                series.Enabled = true;
+            }
+            else if (argument == L"--camera-subpath")
+            {
+                if (i+3 >= argc || cameraSubpath) throw std::invalid_argument("--camera-subpath expects X Y SAMPLE once.");
+                cameraSubpath = CameraSubpathTarget{ReadCoordinate(argv[i+1]),ReadCoordinate(argv[i+2]),ReadCoordinate(argv[i+3])};
+                i += 3;
+                linearComparison = true;
+            }
             else if (argument == L"--bounces") maxIndirectBounces = ParseIndirectBounceCount(++i < argc ? argv[i] : nullptr);
             else if (argument == L"--scene")
             {
@@ -636,14 +901,23 @@ int wmain(int argc, wchar_t **argv)
                     throw std::runtime_error("--scene expects one scene file path.");
                 sceneFile=argv[i];
             }
-            else throw std::runtime_error("Usage: HybridTracerCompositeTest [--scene path.xml] [--full-resolution] [--captures] [--profile | --linear-comparison] [--bounces 0..8]");
+            else throw std::runtime_error("Usage: HybridTracerCompositeTest [--scene path.xml] [--full-resolution] [--captures] [--profile | --linear-comparison | --camera-subpath X Y SAMPLE] [--bdpt] [--bounces 0..8] [--frames N] [--spp N] [--seed N] [--warmup N]");
+        }
+        if (series.Enabled)
+        {
+            if (cameraSubpath || captures || profile || !series.Frames || !series.Spp || !series.Seed ||
+                series.Spp > MaxIndirectSamples || UINT64(series.Frames)*series.Spp > std::numeric_limits<UINT>::max() ||
+                UINT64(series.Seed)+series.Frames-1 > std::numeric_limits<UINT>::max() ||
+                UINT64(series.Frames)+series.Warmup > std::numeric_limits<UINT>::max())
+                throw std::invalid_argument("Render series requires valid frame, sample and seed counts and a separate run from diagnostics.");
+            linearComparison = true;
         }
         if (profile && linearComparison)
             throw std::runtime_error("Linear comparison and profiling require separate runs.");
         ComPtr<ID3D12Debug> debug;
         CheckHR(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)),"D3D12GetDebugInterface");
         debug->EnableDebugLayer();
-        Run(full,captures,profile,linearComparison,maxIndirectBounces,sceneFile);
+        Run(full,captures,profile,linearComparison,maxIndirectBounces,sceneFile,cameraSubpath,series);
         return 0;
     }
     catch (const std::exception &error)

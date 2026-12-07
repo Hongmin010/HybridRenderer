@@ -26,7 +26,7 @@ public:
         bool shareNormalWithCuda = false,
         bool shareDepthWithCuda = false,
         bool shareAlbedoWithCuda = false,
-        bool shareLinearDepthWithCuda = false);
+        bool shareLinearDepthWithCuda = false, bool recordPrimitiveId = false);
 
     void Render(
         ID3D12GraphicsCommandList *commandList,
@@ -52,6 +52,7 @@ public:
 
     ID3D12Resource *GetObjectKeyBuffer() const { return mObjectKeyBuffer.Get(); }
     ID3D12Resource *GetLinearDepthBuffer() const { return mLinearDepthBuffer.Get(); }
+    ID3D12Resource *GetPrimitiveKeyBuffer() const { return mPrimitiveKeyBuffer.Get(); }
 
 private:
     struct ConstantBuffer
@@ -132,8 +133,11 @@ private:
         mRasterDepthBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> mObjectKeyBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> mLinearDepthBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> mPrimitiveKeyBuffer;
     bool mShareLinearDepthWithCuda = false;
-    UINT GetGBufferTargetCount() const { return BaseGBufferTargetCount + (mShareLinearDepthWithCuda ? 1u : 0u); }
+    bool mRecordPrimitiveId = false;
+    UINT GetGBufferTargetCount() const
+    { return BaseGBufferTargetCount + (mShareLinearDepthWithCuda ? 1u : 0u) + (mRecordPrimitiveId ? 1u : 0u); }
 
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>
         mGBufferRtvHeap;
