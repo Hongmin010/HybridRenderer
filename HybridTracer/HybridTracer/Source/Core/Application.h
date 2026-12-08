@@ -5,6 +5,7 @@
 #include "Renderer/DX12Context.h"
 #include "Renderer/RasterGBufferPass.h"
 #include "Renderer/DebugViewPass.h"
+#include "Renderer/OptixTraceOptions.h"
 #include "../../Shaders/IndirectLighting.h"
 
 #include "Scene/Camera.h"
@@ -22,7 +23,8 @@ public:
     ~Application();
 
     int Run(bool smokeTest = false, bool profile = false, bool accumulation = true,
-        unsigned int maxIndirectBounces = DefaultIndirectBounces, const std::filesystem::path &sceneFile = {}, bool bdpt = false);
+        unsigned int maxIndirectBounces = DefaultIndirectBounces, const std::filesystem::path &sceneFile = {}, bool bdpt = false,
+        unsigned int samplesPerFrame = 0, OptixTraceOptions traceOptions = {});
 
     HWND GetWindowHandle() const
     {

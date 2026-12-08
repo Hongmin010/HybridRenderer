@@ -3,6 +3,50 @@
 #include "OptixSurface.cuh"
 
 extern "C" { __constant__ OptixTraceLaunchParams params; }
+namespace HybridTrace
+{
+    __device__ __forceinline__ unsigned int Pixel()
+    {
+        const auto index = optixGetLaunchIndex();
+#ifdef TRACE_SAMPLE_LANES
+        return (index.y+params.TileY)*params.Width+index.x;
+#else
+        return index.y*params.Width+index.x;
+#endif
+    }
+    __device__ __forceinline__ unsigned int SampleBegin()
+    {
+#ifdef TRACE_SAMPLE_LANES
+        return params.SampleBase+optixGetLaunchIndex().z;
+#else
+        return 0;
+#endif
+    }
+    __device__ __forceinline__ unsigned int SampleEnd(unsigned int count)
+    {
+#ifdef TRACE_SAMPLE_LANES
+        return min(count,SampleBegin()+1);
+#else
+        return count;
+#endif
+    }
+    __device__ __forceinline__ unsigned int HitIndex(unsigned int pixel)
+    {
+#ifdef TRACE_SAMPLE_LANES
+        return pixel-params.TileY*params.Width+optixGetLaunchIndex().z*params.TilePixels;
+#else
+        return pixel;
+#endif
+    }
+    __device__ __forceinline__ unsigned int LightingIndex(unsigned int pixel, unsigned int plane)
+    {
+#ifdef TRACE_SAMPLE_LANES
+        return HitIndex(pixel)+plane*params.TilePixels*params.BatchSamples;
+#else
+        return pixel+plane*params.Width*params.Height;
+#endif
+    }
+}
 #include "OptixIndirect.cuh"
 #if defined(RECORD_CAMERA_SUBPATH) || defined(RENDER_BDPT_FRAME)
 #include "OptixLightSubpath.cuh"
@@ -18,8 +62,7 @@ extern "C" __global__ void __raygen__shadow()
         return;
     }
 #endif
-    const uint3 pixel = optixGetLaunchIndex();
-    const unsigned int i = pixel.y * params.Width + pixel.x;
+    const unsigned int i = HybridTrace::Pixel();
 #ifdef RENDER_BDPT_FRAME
     HybridBdpt::Render(i);
 #else
@@ -34,7 +77,7 @@ extern "C" __global__ void __raygen__shadow()
                 0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
             if (blocker) return;
         }
-        params.QueryHits[i] = {};
+        params.QueryHits[HybridTrace::HitIndex(i)] = {};
         return;
     }
     const SurfaceInput s = params.Surfaces[i];
@@ -47,7 +90,7 @@ extern "C" __global__ void __raygen__shadow()
         // Shadow-only launches and directional-only views still need the raw shadow result.
         const bool traceDirectional = !params.IndirectOutput || !params.AdditionalLightCount ||
             params.IndirectDebug || HybridIndirect::HasDirectionalIrradiance();
-        if (traceDirectional)
+        if (traceDirectional && HybridTrace::SampleBegin() == 0)
         {
             const ShadowSettings settings = params.Settings;
             const float3 origin = make_float3(
@@ -65,7 +108,7 @@ extern "C" __global__ void __raygen__shadow()
             result.HitDistance = __uint_as_float(distance);
         }
     }
-    params.Output[i] = result;
+    if (HybridTrace::SampleBegin() == 0) params.Output[i] = result;
     if (params.IndirectOutput)
     {
         const auto material = s.Position.Valid == 1.0f ? HybridIndirect::PrimaryMaterial(s) : TraceMaterial{};
@@ -91,8 +134,7 @@ extern "C" __global__ void __closesthit__shadow()
     optixSetPayload_1(__float_as_uint(optixGetRayTmax()));
     if (params.QueryHits)
     {
-        const auto pixel = optixGetLaunchIndex();
-        params.QueryHits[pixel.y*params.Width+pixel.x] = HybridSurface::ReadCurrentHit(*data,
+        params.QueryHits[HybridTrace::HitIndex(HybridTrace::Pixel())] = HybridSurface::ReadCurrentHit(*data,
             params.Materials[data->ObjectIndex]);
     }
 }

@@ -20,6 +20,14 @@ using namespace HybridInterop;
 
 namespace
 {
+    // A failed submission can leave earlier commands in flight on the borrowed stream.
+    struct DrainFailedSubmission
+    {
+        CUstream Stream;
+        bool Submitted = false;
+        ~DrainFailedSubmission() { if (!Submitted) cuStreamSynchronize(Stream); }
+    };
+
     void CheckOptix(OptixResult result, const char *operation, const char *log = "")
     {
         if (result != OPTIX_SUCCESS)
@@ -36,12 +44,13 @@ namespace
         if (!input) throw std::runtime_error("Cannot read OptiX device source/header: " + path.u8string());
         return {(std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()};
     }
-    std::vector<char> CompileDeviceCode(bool enableCameraSubpath, bool bdpt)
+    std::vector<char> CompileDeviceCode(bool enableCameraSubpath, bool bdpt,
+        OptixTraceOptions execution, bool reduction = false)
     {
         wchar_t executable[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, executable, MAX_PATH);
         const auto folder = std::filesystem::path(executable).parent_path() / L"Shaders";
-        const auto source = ReadText(folder / L"OptixShadow.cu");
+        const auto source = ReadText(folder / (reduction ? L"SampleReduction.cu" : L"OptixShadow.cu"));
         const auto surface = ReadText(folder / L"SurfaceInput.h");
         const auto shared = ReadText(folder / L"OptixTraceShared.h");
         std::vector<std::string> headerSources = {surface, shared,ReadText(folder/L"OptixSceneData.h"),
@@ -78,7 +87,7 @@ namespace
             nvrtcProgram Handle = nullptr;
             ~Program() { if (Handle) nvrtcDestroyProgram(&Handle); }
         } program;
-        CheckNvrtc(nvrtcCreateProgram(&program.Handle, source.c_str(), "OptixShadow.cu",
+        CheckNvrtc(nvrtcCreateProgram(&program.Handle, source.c_str(), reduction ? "SampleReduction.cu" : "OptixShadow.cu",
             static_cast<int>(headers.size()), headers.data(), names.data()), "nvrtcCreateProgram(shadow)");
         CUdevice device;
         CheckCuda(cuCtxGetDevice(&device), "cuCtxGetDevice(shadow)");
@@ -87,9 +96,14 @@ namespace
         CheckCuda(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device), "cuDeviceGetAttribute(minor)");
         const std::string architecture = "--gpu-architecture=compute_" + std::to_string(major*10+minor);
         const std::string cudaInclude = std::string("--include-path=") + HYBRIDTRACER_CUDA_INCLUDE_DIR;
-        const char *options[] = {architecture.c_str(), "--std=c++14", "--fmad=false", cudaInclude.c_str(),
-            "--device-as-default-execution-space", bdpt ? "-DRENDER_BDPT_FRAME=1" : "-DRECORD_CAMERA_SUBPATH=1"};
-        const auto result = nvrtcCompileProgram(program.Handle, enableCameraSubpath || bdpt ? 6 : 5, options);
+        std::vector<const char *> options = {architecture.c_str(), "--std=c++14", "--fmad=false", cudaInclude.c_str(),
+            "--device-as-default-execution-space"};
+        if (enableCameraSubpath) options.push_back("-DRECORD_CAMERA_SUBPATH=1");
+        if (bdpt) options.push_back("-DRENDER_BDPT_FRAME=1");
+        if (execution.SampleParallel) options.push_back("-DTRACE_SAMPLE_LANES=1");
+        if (execution.BdptOptimizations & BdptSkipOccluded) options.push_back("-DBDPT_SKIP_OCCLUDED=1");
+        if (execution.BdptOptimizations & BdptCompactPaths) options.push_back("-DBDPT_COMPACT_PATHS=1");
+        const auto result = nvrtcCompileProgram(program.Handle, static_cast<int>(options.size()), options.data());
         size_t logBytes = 0;
         CheckNvrtc(nvrtcGetProgramLogSize(program.Handle, &logBytes), "nvrtcGetProgramLogSize(shadow)");
         std::vector<char> log(logBytes);
@@ -100,7 +114,8 @@ namespace
         CheckNvrtc(nvrtcGetPTXSize(program.Handle, &bytes), "nvrtcGetPTXSize(shadow)");
         std::vector<char> ptx(bytes);
         CheckNvrtc(nvrtcGetPTX(program.Handle, ptx.data()), "nvrtcGetPTX(shadow)");
-        std::cout << "OptiX shadow device programs compiled with NVRTC for compute_" << major << minor << ".\n";
+        std::cout << (reduction ? "Sample reduction" : "OptiX shadow device programs")
+            << " compiled with NVRTC for compute_" << major << minor << ".\n";
         return ptx;
     }
     struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) EmptyRecord
@@ -128,12 +143,16 @@ OptixTracePass::~OptixTracePass()
     if (mStream) cuStreamSynchronize(mStream);
     if (mLaunchDone) cuEventDestroy(mLaunchDone);
     if (mHostParams) cuMemFreeHost(mHostParams);
+    if (mBatchParams) cuMemFreeHost(mBatchParams);
     if (mParams) cuMemFree(mParams);
     if (mMaterials) cuMemFree(mMaterials);
     if (mPrimaryGeometry) cuMemFree(mPrimaryGeometry);
     if (mOutput) cuMemFree(mOutput);
     if (mIndirect) cuMemFree(mIndirect);
     if (mIndirectHits) cuMemFree(mIndirectHits);
+    if (mSampleHits) cuMemFree(mSampleHits);
+    if (mSampleLighting) cuMemFree(mSampleLighting);
+    if (mReductionModule) cuModuleUnload(mReductionModule);
     if (mIndirectDebug) cuMemFree(mIndirectDebug);
     if (mCameraSubpath) cuMemFree(mCameraSubpath);
     if (mLightSubpath) cuMemFree(mLightSubpath);
@@ -209,7 +228,7 @@ namespace
 
 void OptixTracePass::Initialize(CUcontext context, CUstream stream, const OptixSceneGAS &gas,
     unsigned int width, unsigned int height, bool enableIndirect, bool enableDiagnostics,
-    const std::vector<SceneLight> &additionalLights, bool enableCameraSubpath, bool bdpt)
+    const std::vector<SceneLight> &additionalLights, bool enableCameraSubpath, bool bdpt, OptixTraceOptions options)
 {
     if (mCudaContext || !context || !stream || !gas.GetContext() || !gas.GetHandle() ||
         !width || !height || static_cast<size_t>(width)*height > std::numeric_limits<unsigned int>::max())
@@ -217,6 +236,9 @@ void OptixTracePass::Initialize(CUcontext context, CUstream stream, const OptixS
     if (additionalLights.size() > MaxAdditionalLights || (!enableIndirect && !additionalLights.empty()))
         throw std::runtime_error("Additional lighting requires lighting outputs and supports at most 16 lights.");
     if (enableCameraSubpath && !enableIndirect) throw std::runtime_error("Camera subpath capture requires the PT launch.");
+    if ((options.SampleParallel && (!enableIndirect || enableDiagnostics || enableCameraSubpath)) ||
+        (options.BdptOptimizations && (!bdpt || (options.BdptOptimizations & ~BdptProductionOptimizations))))
+        throw std::runtime_error("Sample lanes require rendering without path diagnostics, and BDPT options require full-frame BDPT.");
     mAdditionalLightCount = static_cast<unsigned int>(additionalLights.size());
     if (enableIndirect && size_t(width)*height > std::numeric_limits<unsigned int>::max()/GetLightingPlaneCount())
         throw std::runtime_error("Lighting planes exceed the supported dimensions.");
@@ -231,6 +253,7 @@ void OptixTracePass::Initialize(CUcontext context, CUstream stream, const OptixS
     mGas = gas.GetHandle();
     mWidth = width;
     mHeight = height;
+    mBdpt = bdpt;
     CheckCuda(cuCtxSetCurrent(context), "cuCtxSetCurrent(trace initialize)");
     CUcontext streamContext = nullptr;
     CheckCuda(cuStreamGetCtx(stream, &streamContext), "cuStreamGetCtx(trace)");
@@ -238,7 +261,13 @@ void OptixTracePass::Initialize(CUcontext context, CUstream stream, const OptixS
         throw std::runtime_error("Trace stream, GAS and SurfaceInput must share one CUDA context.");
     CheckCuda(cuEventCreate(&mLaunchDone, CU_EVENT_DISABLE_TIMING), "cuEventCreate(trace)");
 
-    const auto ptx = CompileDeviceCode(enableCameraSubpath,bdpt);
+    const auto ptx = CompileDeviceCode(enableCameraSubpath,bdpt,options);
+    if (options.SampleParallel)
+    {
+        const auto reduction = CompileDeviceCode(false,false,{},true);
+        CheckCuda(cuModuleLoadData(&mReductionModule,reduction.data()), "cuModuleLoadData(sample reduction)");
+        CheckCuda(cuModuleGetFunction(&mReduction,mReductionModule,"ReduceSampleLighting"), "cuModuleGetFunction(sample reduction)");
+    }
     OptixModuleCompileOptions moduleOptions = {};
     moduleOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     moduleOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
@@ -406,7 +435,8 @@ void OptixTracePass::LaunchIndirect(CUdeviceptr surfaces, const ShadowSettings &
     }
     parameters.AdditionalLightCount=mAdditionalLightCount;
     std::copy(mAdditionalLights.begin(),mAdditionalLights.end(),parameters.AdditionalLights);
-    Enqueue(parameters);
+    if (mReduction && indirect.SamplesPerPixel > 1) EnqueueSampleTiles(parameters);
+    else Enqueue(parameters);
 }
 
 void OptixTracePass::LaunchSurfaceQueries(CUdeviceptr rays, CUdeviceptr hits)
@@ -440,15 +470,109 @@ BdptConnectionSet OptixTracePass::ReadBdptConnections(const ShadowSettings &sett
 
 void OptixTracePass::Enqueue(const OptixTraceLaunchParams &parameters)
 {
+    PrepareLaunch();
+    DrainFailedSubmission failure{mStream};
+    *mHostParams = parameters;
+    mHostParams->BatchSamples = 1;
+    mHostParams->TilePixels = parameters.Width*parameters.Height;
+    RecordCudaTiming(mTiming,CudaTimingMark::TraceBegin,mStream);
+    Submit(*mHostParams,parameters.Height,1);
+    CompleteLaunch();
+    failure.Submitted = true;
+}
+
+void OptixTracePass::PrepareLaunch()
+{
     CheckCuda(cuCtxSetCurrent(mCudaContext), "cuCtxSetCurrent(trace launch)");
     if (mLaunched) CheckCuda(cuEventQuery(mLaunchDone), "Previous trace must complete before reusing launch params/output");
-    *mHostParams = parameters;
-    mHostParams->Materials = reinterpret_cast<const TraceMaterial *>(mMaterials);
-    mHostParams->MaterialCount = mSbt.hitgroupRecordCount;
-    CheckCuda(cuMemcpyHtoDAsync(mParams,mHostParams,sizeof(OptixTraceLaunchParams),mStream), "cuMemcpyHtoDAsync(trace params)");
-    RecordCudaTiming(mTiming,CudaTimingMark::TraceBegin,mStream);
-    CheckOptix(optixLaunch(mPipeline,mStream,mParams,sizeof(OptixTraceLaunchParams),&mSbt,parameters.Width,parameters.Height,1), "optixLaunch(trace)");
+}
+
+void OptixTracePass::Submit(OptixTraceLaunchParams &parameters, unsigned int rows, unsigned int lanes)
+{
+    parameters.Materials = reinterpret_cast<const TraceMaterial *>(mMaterials);
+    parameters.MaterialCount = mSbt.hitgroupRecordCount;
+    CheckCuda(cuMemcpyHtoDAsync(mParams,&parameters,sizeof(parameters),mStream), "cuMemcpyHtoDAsync(trace params)");
+    CheckOptix(optixLaunch(mPipeline,mStream,mParams,sizeof(parameters),&mSbt,parameters.Width,rows,lanes), "optixLaunch(trace)");
+}
+
+void OptixTracePass::CompleteLaunch()
+{
     RecordCudaTiming(mTiming,CudaTimingMark::TraceEnd,mStream);
     CheckCuda(cuEventRecord(mLaunchDone, mStream), "cuEventRecord(trace)");
     mLaunched = true;
+}
+
+void OptixTracePass::EnqueueSampleTiles(const OptixTraceLaunchParams &parameters)
+{
+    PrepareLaunch();
+    DrainFailedSubmission failure{mStream};
+    unsigned int planes = GetLightingPlaneCount();
+    if (!mSampleLaneBudget)
+    {
+        size_t available = 0, total = 0;
+        CheckCuda(cuMemGetInfo(&available,&total), "cuMemGetInfo(sample lanes)");
+        const size_t bytesPerLane = sizeof(SurfaceHit)+planes*sizeof(IndirectLighting);
+        mSampleLaneBudget = std::min(size_t(256)*1024*1024,available/3)/bytesPerLane;
+    }
+    const auto batch = std::min({parameters.Indirect.SamplesPerPixel,16u,static_cast<unsigned int>(mSampleLaneBudget/mWidth)});
+    if (!batch) throw std::runtime_error("Insufficient GPU memory for one row of sample lanes.");
+    const auto rows = static_cast<unsigned int>(std::min(size_t(mHeight),mSampleLaneBudget/(size_t(mWidth)*batch)));
+    const size_t lanes = size_t(mWidth)*rows*batch;
+    if (mSampleLaneCapacity < lanes)
+    {
+        mSampleLaneCapacity = 0;
+        if (mSampleHits)
+        {
+            CheckCuda(cuMemFree(mSampleHits), "cuMemFree(previous sample hits)");
+            mSampleHits = 0;
+        }
+        if (mSampleLighting)
+        {
+            CheckCuda(cuMemFree(mSampleLighting), "cuMemFree(previous sample lighting)");
+            mSampleLighting = 0;
+        }
+        CheckCuda(cuMemAlloc(&mSampleHits,lanes*sizeof(SurfaceHit)), "cuMemAlloc(sample hits)");
+        CheckCuda(cuMemAlloc(&mSampleLighting,lanes*planes*sizeof(IndirectLighting)), "cuMemAlloc(sample lighting)");
+        mSampleLaneCapacity = lanes;
+    }
+    const auto totalSamples = parameters.Indirect.SamplesPerPixel;
+    const size_t launches = size_t((mHeight-1)/rows+1)*((totalSamples-1)/batch+1);
+    if (mBatchParamCapacity < launches)
+    {
+        mBatchParamCapacity = 0;
+        if (mBatchParams) CheckCuda(cuMemFreeHost(mBatchParams), "cuMemFreeHost(previous sample parameters)");
+        mBatchParams = nullptr;
+        CheckCuda(cuMemHostAlloc(reinterpret_cast<void **>(&mBatchParams),launches*sizeof(*mBatchParams),0),
+            "cuMemHostAlloc(sample launch parameters)");
+        mBatchParamCapacity = launches;
+    }
+    unsigned int pixels = mWidth*mHeight;
+    unsigned int normalizeDirect = mBdpt ? 1u : 0u;
+    auto *slot = mBatchParams;
+    RecordCudaTiming(mTiming,CudaTimingMark::TraceBegin,mStream);
+    for (unsigned int y = 0; y < mHeight; y += rows)
+    {
+        const auto height = std::min(rows,mHeight-y);
+        unsigned int pixelOffset = y*mWidth, tilePixels = height*mWidth;
+        for (unsigned int first = 0; first < totalSamples; first += batch)
+        {
+            unsigned int count = std::min(batch,totalSamples-first);
+            *slot = parameters;
+            slot->SampleBase = first;
+            slot->BatchSamples = count;
+            slot->TileY = y;
+            slot->TilePixels = tilePixels;
+            slot->QueryHits = reinterpret_cast<SurfaceHit *>(mSampleHits);
+            slot->IndirectOutput = reinterpret_cast<IndirectLighting *>(mSampleLighting);
+            Submit(*slot++,height,count);
+            unsigned int reset = first == 0, finish = first+count == totalSamples;
+            float inverse = 1.0f/totalSamples;
+            void *args[] = {&mSampleLighting,&mIndirect,&pixels,&tilePixels,&pixelOffset,&count,&planes,
+                            &reset,&finish,&inverse,&normalizeDirect};
+            CheckCuda(cuLaunchKernel(mReduction,(tilePixels*planes+255)/256,1,1,256,1,1,0,mStream,args,nullptr),
+                "cuLaunchKernel(ReduceSampleLighting)");
+        }
+    }
+    CompleteLaunch();
+    failure.Submitted = true;
 }

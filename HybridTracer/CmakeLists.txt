@@ -337,6 +337,7 @@ if(HYBRIDTRACER_ENABLE_HYBRID_RENDERER)
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/BSDF.cuh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/SurfaceInput.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/TemporalAccumulation.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/SampleReduction.cu"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/Fullscreen.hlsli"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/Composite.hlsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/HybridTracer/Shaders/ToneMap.hlsl"

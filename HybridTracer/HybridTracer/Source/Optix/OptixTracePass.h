@@ -2,6 +2,7 @@
 
 #include "../../Shaders/OptixTraceShared.h"
 #include "Scene/Light.h"
+#include "Renderer/OptixTraceOptions.h"
 #include <cuda.h>
 #include "Interop/CudaTimingEvents.h"
 #include <array>
@@ -22,7 +23,8 @@ public:
 
     void Initialize(CUcontext context, CUstream stream, const OptixSceneGAS &gas,
         unsigned int width, unsigned int height, bool enableIndirect = false, bool enableDiagnostics = false,
-        const std::vector<SceneLight> &additionalLights = {}, bool enableCameraSubpath = false, bool bdpt = false);
+        const std::vector<SceneLight> &additionalLights = {}, bool enableCameraSubpath = false, bool bdpt = false,
+        OptixTraceOptions options = {});
     // Enqueues on the SAME stream as SurfaceInput production. Does not wait on the CPU.
     // Input stays alive until this stream completes. Finish prior launch before reuse.
     void Launch(CUdeviceptr surfaces, const ShadowSettings &settings);
@@ -46,6 +48,10 @@ public:
 
 private:
     void Enqueue(const OptixTraceLaunchParams &parameters);
+    void EnqueueSampleTiles(const OptixTraceLaunchParams &parameters);
+    void PrepareLaunch();
+    void Submit(OptixTraceLaunchParams &parameters, unsigned int rows, unsigned int lanes);
+    void CompleteLaunch();
     CUcontext mCudaContext = nullptr;
     CUstream mStream = nullptr;
     OptixDeviceContext mOptixContext = nullptr;
@@ -61,6 +67,13 @@ private:
     CUdeviceptr mLightSubpath = 0;
     CUdeviceptr mBdptConnections = 0;
     OptixTraceLaunchParams *mHostParams = nullptr;
+    OptixTraceLaunchParams *mBatchParams = nullptr;
+    size_t mBatchParamCapacity = 0;
+    CUmodule mReductionModule = nullptr;
+    CUfunction mReduction = nullptr;
+    CUdeviceptr mSampleHits = 0, mSampleLighting = 0;
+    size_t mSampleLaneBudget = 0, mSampleLaneCapacity = 0;
+    bool mBdpt = false;
     size_t mOutputBytes = 0;
     unsigned int mWidth = 0, mHeight = 0;
     unsigned int mAdditionalLightCount = 0;

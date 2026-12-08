@@ -14,17 +14,17 @@ namespace HybridBdpt
     __device__ __forceinline__ Vector3 Product(Vector3 a, Vector3 b)
     { return {a.X*b.X,a.Y*b.Y,a.Z*b.Z}; }
 
-    __device__ __forceinline__ Vector3 OrientedNormal(const SubpathVertex &vertex)
+    __device__ __forceinline__ Vector3 OrientedNormal(const BdptVertex &vertex)
     { return vertex.FrontFace ? vertex.GeometricNormal : Scale(vertex.GeometricNormal,-1); }
 
-    __device__ __forceinline__ bool Connectible(const SubpathVertex &vertex)
+    __device__ __forceinline__ bool Connectible(const BdptVertex &vertex)
     {
         return vertex.MaterialIndex < params.MaterialCount &&
             (vertex.FrontFace || params.Materials[vertex.MaterialIndex].TwoSided) &&
             HasContinuousLobes(params.Materials[vertex.MaterialIndex].Bsdf);
     }
 
-    __device__ __forceinline__ bool OnReflectingSide(const SubpathVertex &v, Vector3 wi, Vector3 wo)
+    __device__ __forceinline__ bool OnReflectingSide(const BdptVertex &v, Vector3 wi, Vector3 wo)
     {
         const auto ng = OrientedNormal(v);
         return Dot(ng,wi) > 0 && Dot(ng,wo) > 0;
@@ -43,22 +43,57 @@ namespace HybridBdpt
 
     struct CompletePath
     {
-        const SubpathVertex *Surfaces[MaxPathVertices-1]; // Camera order from the fixed raster hit.
+#ifdef BDPT_COMPACT_PATHS
+        const BdptCameraPath *Camera;
+        const BdptLightPath *Light;
+        unsigned int CameraSurfaces, LightCount;
+        Vector3 Connection;
+#else
+        const BdptVertex *Surfaces[MaxPathVertices-1]; // Camera order from the fixed raster hit.
         Vector3 Directions[MaxPathVertices-1];           // From each vertex to its successor, including the connection.
+#endif
         Vector3 EmitterPosition;
         unsigned int Count;
     };
 
-    __device__ __forceinline__ Vector3 Position(const CompletePath &path, unsigned int i)
-    { return i+1 == path.Count ? path.EmitterPosition : path.Surfaces[i]->Position; }
+    __device__ __forceinline__ const BdptVertex &Surface(const CompletePath &path, unsigned int i)
+    {
+#ifdef BDPT_COMPACT_PATHS
+        return i < path.CameraSurfaces ? path.Camera->Vertices[i] : path.Light->Surfaces[path.Count-i-2];
+#else
+        return *path.Surfaces[i];
+#endif
+    }
 
-    __device__ __forceinline__ void Complete(CompletePath &path, const CameraSubpath &camera, const LightSubpath &light,
+    __device__ __forceinline__ Vector3 Direction(const CompletePath &path, unsigned int i)
+    {
+#ifdef BDPT_COMPACT_PATHS
+        if (i < path.CameraSurfaces)
+            return i+1 < path.CameraSurfaces || path.LightCount == 0 ? path.Camera->Vertices[i].SampleDirection : path.Connection;
+        const auto index = path.Count-i-2;
+        return Scale(index == 0 ? path.Light->Emitter.Direction : path.Light->Surfaces[index-1].SampleDirection,-1);
+#else
+        return path.Directions[i];
+#endif
+    }
+
+    __device__ __forceinline__ Vector3 Position(const CompletePath &path, unsigned int i)
+    { return i+1 == path.Count ? path.EmitterPosition : Surface(path,i).Position; }
+
+    __device__ __forceinline__ void Complete(CompletePath &path, const BdptCameraPath &camera, const BdptLightPath &light,
         unsigned int t, unsigned int s, Vector3 connection, Vector3 emitterPosition)
     {
         const bool emitterHit = s == 0;
         const auto cameraSurfaces = emitterHit ? t-1 : t;
         path.Count = t+s;
         path.EmitterPosition = emitterPosition;
+#ifdef BDPT_COMPACT_PATHS
+        path.Camera = &camera;
+        path.Light = &light;
+        path.CameraSurfaces = cameraSurfaces;
+        path.LightCount = s;
+        path.Connection = connection;
+#else
         for (unsigned int j = 0; j < cameraSurfaces; ++j)
         {
             path.Surfaces[j] = &camera.Vertices[j];
@@ -71,6 +106,7 @@ namespace HybridBdpt
             path.Directions[t+j-1] = index == 0 ? Scale(light.Emitter.Direction,-1) :
                 Scale(light.Surfaces[index-1].SampleDirection,-1);
         }
+#endif
     }
 
     __device__ __forceinline__ double AreaDensity(float pdf, const CompletePath &path, unsigned int from,
@@ -79,22 +115,22 @@ namespace HybridBdpt
         const auto step = Difference(Position(path,to),Position(path,from));
         const float distanceSquared = Dot(step,step);
         if (!(distanceSquared > 0)) return 0;
-        const auto ng = to+1 == path.Count ? emitter.Normal : path.Surfaces[to]->GeometricNormal;
+        const auto ng = to+1 == path.Count ? emitter.Normal : Surface(path,to).GeometricNormal;
         return double(pdf)*fabsf(Dot(ng,step))*rsqrtf(distanceSquared)/distanceSquared;
     }
 
     __device__ __forceinline__ double SurfaceDensity(const CompletePath &path, unsigned int from, bool cameraDirection,
         unsigned int currentS, unsigned int currentT, const LightSubpathEmitter &emitter)
     {
-        const auto &v = *path.Surfaces[from];
+        const auto &v = Surface(path,from);
         if (v.MaterialIndex >= params.MaterialCount) return 0;
         const auto &mat = params.Materials[v.MaterialIndex];
         if (!v.FrontFace && !mat.TwoSided) return 0;
         // A realized delta event constrains a direction. Its reciprocal probability mass carries no area Jacobian.
         if (!HasContinuousLobes(mat.Bsdf)) return v.Measure == SampleMeasure::Discrete ? v.SamplePdf : 0;
 
-        const Vector3 previous = from == 0 ? v.DirectionToPrevious : Scale(path.Directions[from-1],-1);
-        const Vector3 next = path.Directions[from];
+        const Vector3 previous = from == 0 ? v.DirectionToPrevious : Scale(Direction(path,from-1),-1);
+        const Vector3 next = Direction(path,from);
         if (!OnReflectingSide(v,previous,next)) return 0;
         const bool fromRecordedWalk = cameraDirection ? currentS == 0 || from+1 < currentT : from > currentT;
         const float pdf = fromRecordedWalk ? v.SamplePdf :
@@ -117,7 +153,7 @@ namespace HybridBdpt
         const unsigned int maxS = min(MaxBdptLightVertices,count-1);
         if (maxS >= 2)
         {
-            const auto towardSurface = Scale(path.Directions[count-2],-1);
+            const auto towardSurface = Scale(Direction(path,count-2),-1);
             const float pdf = connection.S >= 2 ? emitter.DirectionPdf : emitter.Kind == TraceLightKind::Point ? InvPi/4 :
                 fmaxf(0,Dot(emitter.Normal,towardSurface))*InvPi;
             lightPrefix[2] = lightPrefix[1]*AreaDensity(pdf,path,count-1,count-2,emitter);
@@ -131,7 +167,7 @@ namespace HybridBdpt
             const auto t = count-s;
             if (s > 0 && t-1 > cameraLimit) continue;
             if (s == 0 ? emitter.Kind == TraceLightKind::Point :
-                !Connectible(*path.Surfaces[t-1]) || (s > 1 && !Connectible(*path.Surfaces[t]))) continue;
+                !Connectible(Surface(path,t-1)) || (s > 1 && !Connectible(Surface(path,t)))) continue;
             // The emitter index is sampled jointly for every strategy, including BSDF hits on that emitter.
             const double pdf = emitter.SelectionPdf*eyePrefix[t]*lightPrefix[s];
             connection.StrategyPdfs[s] = pdf;
@@ -157,8 +193,8 @@ namespace HybridBdpt
         connection.Weighted = Scale(value,connection.MisWeight);
     }
 
-    __device__ __forceinline__ void Connect(BdptConnection &record, const CameraSubpath &camera,
-        const LightSubpath &light, unsigned int s, unsigned int t, bool frame)
+    __device__ __forceinline__ void Connect(BdptConnection &record, const BdptCameraPath &camera,
+        const BdptLightPath &light, unsigned int s, unsigned int t, bool frame)
     {
         record.S = s;
         record.T = t;
@@ -197,14 +233,20 @@ namespace HybridBdpt
             lightValue = Scale(ReadVector(params.AdditionalLights[e.LightIndex].Emission),1/(e.SelectionPdf*e.PositionPdf));
         }
         const auto value = Scale(Product(Product(c.Throughput,fc),lightValue),cameraCosine*lightCosine/distanceSquared);
+#ifdef BDPT_SKIP_OCCLUDED
+        const bool visible = Nonzero(value) && Visible(c.Position,OrientedNormal(c),endpoint,lightNormal);
+        if (frame && !visible) return;
+#endif
         CompletePath path = {};
         Complete(path,camera,light,t,s,wi,e.Position);
-        Finish(record,path,e,camera.MaxBounces,frame,value,
-            Nonzero(value) && Visible(c.Position,OrientedNormal(c),endpoint,lightNormal));
+#ifndef BDPT_SKIP_OCCLUDED
+        const bool visible = Nonzero(value) && Visible(c.Position,OrientedNormal(c),endpoint,lightNormal);
+#endif
+        Finish(record,path,e,camera.MaxBounces,frame,value,visible);
     }
 
-    __device__ __forceinline__ bool HitEmitter(BdptConnection &record, const CameraSubpath &camera,
-        const LightSubpath &light, unsigned int cameraVertex, bool frame)
+    __device__ __forceinline__ bool HitEmitter(BdptConnection &record, const BdptCameraPath &camera,
+        const BdptLightPath &light, unsigned int cameraVertex, bool frame)
     {
         const auto &e = light.Emitter;
         const auto &emitter = params.AdditionalLights[e.LightIndex];
@@ -225,11 +267,18 @@ namespace HybridBdpt
         if (fabsf(Dot(relative,u)) > Dot(u,u) || fabsf(Dot(relative,v)) > Dot(v,v)) return false;
 
         record.T = cameraVertex+2;
+#ifdef BDPT_SKIP_OCCLUDED
+        const auto value = Scale(Product(Product(c.Throughput,c.SampleWeight),ReadVector(emitter.Emission)),1/e.SelectionPdf);
+        const bool visible = Nonzero(value) && Visible(c.Position,side,hit,e.Normal);
+        if (frame && !visible) return true;
+#endif
         CompletePath path = {};
         Complete(path,camera,light,record.T,0,wi,hit);
+#ifndef BDPT_SKIP_OCCLUDED
         const auto value = Scale(Product(Product(c.Throughput,c.SampleWeight),ReadVector(emitter.Emission)),1/e.SelectionPdf);
-        Finish(record,path,e,camera.MaxBounces,frame,value,
-            Nonzero(value) && Visible(c.Position,side,hit,e.Normal));
+        const bool visible = Nonzero(value) && Visible(c.Position,side,hit,e.Normal);
+#endif
+        Finish(record,path,e,camera.MaxBounces,frame,value,visible);
         return true;
     }
 
@@ -249,7 +298,7 @@ namespace HybridBdpt
         }
     }
 
-    __device__ __forceinline__ void Evaluate(const CameraSubpath &camera, const LightSubpath &light,
+    __device__ __forceinline__ void Evaluate(const BdptCameraPath &camera, const BdptLightPath &light,
         Vector3 &direct, Vector3 &indirect, bool frame, BdptConnectionSet *capture = nullptr)
     {
         if (!camera.VertexCount || !(light.Emitter.SelectionPdf > 0)) return;
@@ -296,8 +345,8 @@ namespace HybridBdpt
 #endif
 
 #ifdef RENDER_BDPT_FRAME
-    __device__ __forceinline__ void TraceCamera(CameraSubpath &path, unsigned int pixel, unsigned int sampleIndex,
-        const SubpathVertex &primary)
+    __device__ __forceinline__ void TraceCamera(BdptCameraPath &path, unsigned int pixel, unsigned int sampleIndex,
+        const BdptVertex &primary)
     {
         path = {};
         path.Vertices[0] = primary;
@@ -326,15 +375,15 @@ namespace HybridBdpt
             unsigned int blocker = 0, distance = 0;
             optixTrace(params.Gas,origin,make_float3(d.X,d.Y,d.Z),settings.TMin,settings.TMax,
                 0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
-            if (!blocker || !params.QueryHits[pixel].Valid) break;
-            HybridIndirect::RecordHit(path.Vertices[path.VertexCount++],params.QueryHits[pixel],d,throughput);
+            const auto hit = HybridTrace::HitIndex(pixel);
+            if (!blocker || !params.QueryHits[hit].Valid) break;
+            HybridIndirect::RecordHit(path.Vertices[path.VertexCount++],params.QueryHits[hit],d,throughput);
         }
     }
 
     __device__ __forceinline__ void Render(unsigned int pixel)
     {
         const auto input = params.Surfaces[pixel];
-        const auto pixels = params.Width*params.Height;
         const bool valid = input.Position.Valid == 1;
         Vector3 direct = {}, indirect = {};
         if (valid)
@@ -347,36 +396,41 @@ namespace HybridBdpt
                 const auto &geom = params.PrimaryGeometry[object-1];
                 const auto triangle = geom.Indices[primitive-1];
                 const auto a = geom.Vertices[triangle.X], b = geom.Vertices[triangle.Y], c = geom.Vertices[triangle.Z];
-                SubpathVertex primary = {};
+                BdptVertex primary = {};
                 primary.GeometricNormal = Normalize(Cross({b.X-a.X,b.Y-a.Y,b.Z-a.Z},{c.X-a.X,c.Y-a.Y,c.Z-a.Z}));
                 primary.ShadingNormal = {input.NormalX,input.NormalY,input.NormalZ};
                 primary.Position = {input.Position.X,input.Position.Y,input.Position.Z};
                 primary.MaterialIndex = object-1;
+#ifndef BDPT_COMPACT_PATHS
                 primary.PrimitiveIndex = primitive-1;
+#endif
                 primary.FrontFace = (input.ObjectKey & 1u) == 0;
                 const auto ng = OrientedNormal(primary);
                 if (Dot(primary.ShadingNormal,ng) < 0) primary.ShadingNormal = Scale(primary.ShadingNormal,-1);
                 primary.DirectionToPrevious = Normalize(Difference({params.Indirect.CameraX,params.Indirect.CameraY,
                     params.Indirect.CameraZ},primary.Position));
                 primary.Throughput = {1,1,1};
-                for (unsigned int sample = 0; sample < params.Indirect.SamplesPerPixel; ++sample)
+                for (unsigned int sample = HybridTrace::SampleBegin();
+                    sample < HybridTrace::SampleEnd(params.Indirect.SamplesPerPixel); ++sample)
                 {
-                    CameraSubpath camera;
-                    LightSubpath light;
+                    BdptCameraPath camera;
+                    BdptLightPath light;
                     TraceCamera(camera,pixel,sample,primary);
                     HybridLightPath::Trace(light,pixel,sample,min(LightSubpathMaxScatters+1,params.Indirect.MaxBounces));
                     Evaluate(camera,light,direct,indirect,true);
                 }
+#ifndef TRACE_SAMPLE_LANES
                 const float invSpp = 1.f/params.Indirect.SamplesPerPixel;
                 direct = Scale(direct,invSpp);
                 indirect = Scale(indirect,invSpp);
+#endif
             }
         }
-        params.Output[pixel] = {valid ? 1.f : 0.f,0,0,valid};
-        params.IndirectOutput[pixel] = {indirect.X,indirect.Y,indirect.Z,valid};
+        if (HybridTrace::SampleBegin() == 0) params.Output[pixel] = {valid ? 1.f : 0.f,0,0,valid};
+        params.IndirectOutput[HybridTrace::LightingIndex(pixel,0)] = {indirect.X,indirect.Y,indirect.Z,valid};
         const IndirectLighting directResult = {direct.X,direct.Y,direct.Z,valid};
-        params.IndirectOutput[pixel+UnshadowedDirectPlane*pixels] = directResult;
-        params.IndirectOutput[pixel+ShadowedDirectPlane*pixels] = directResult;
+        params.IndirectOutput[HybridTrace::LightingIndex(pixel,UnshadowedDirectPlane)] = directResult;
+        params.IndirectOutput[HybridTrace::LightingIndex(pixel,ShadowedDirectPlane)] = directResult;
     }
 #endif
 }

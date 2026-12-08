@@ -16,11 +16,12 @@ HybridFramePipeline::~HybridFramePipeline()
 
 void HybridFramePipeline::Initialize(ID3D12Device *device, ID3D12CommandQueue *queue, DXGI_FORMAT format,
     UINT width, UINT height, UINT frameCount, const Scene &scene, bool enableProfiling, bool enableAccumulation,
-    std::optional<CameraSubpathTarget> cameraSubpath, bool bdpt)
+    std::optional<CameraSubpathTarget> cameraSubpath, bool bdpt, OptixTraceOptions traceOptions, DWORD frameWaitMs)
 {
     if (bdpt && (cameraSubpath || scene.GetDirectionalLight().Intensity > 0))
         throw std::invalid_argument("Full-frame BDPT requires a finite-light scene and a separate run from subpath capture.");
     mBdpt = bdpt;
+    mFrameWaitMs = frameWaitMs;
     mCameraSubpath = cameraSubpath;
     mQueue = queue;
     CheckHR(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&mCompleted)),"CreateFence(hybrid frame)");
@@ -33,7 +34,7 @@ void HybridFramePipeline::Initialize(ID3D12Device *device, ID3D12CommandQueue *q
     mGas.Initialize(mSurface.GetContext(),mSurface.GetStream());
     mGas.Build(scene);
     mTrace.Initialize(mSurface.GetContext(),mSurface.GetStream(),mGas,width,height,true,false,scene.GetAdditionalLights(),
-        mCameraSubpath.has_value(),mBdpt);
+        mCameraSubpath.has_value(),mBdpt,traceOptions);
     mAccumulation.Initialize(mSurface.GetContext(),mSurface.GetStream(),width,height,mTrace.GetLightingPlaneCount());
     mAccumulation.SetEnabled(enableAccumulation);
     mShadow.Initialize(device,mSurface.GetContext(),mSurface.GetStream(),mTrace.GetOutputBytes());
@@ -46,14 +47,14 @@ void HybridFramePipeline::Initialize(ID3D12Device *device, ID3D12CommandQueue *q
     mTrace.SetTimingEvents(mProfiler.CudaEvents());
 }
 
-void HybridFramePipeline::WaitForIdle()
+void HybridFramePipeline::WaitForIdle(DWORD timeoutMs)
 {
     if (!mQueue || !mCompleted || !mCompletedEvent) return;
     const UINT64 value = ++mIdleValue;
     CheckHR(mQueue->Signal(mCompleted.Get(),value),"Signal(hybrid frame complete)");
     CheckHR(mCompleted->SetEventOnCompletion(value,mCompletedEvent),"SetEventOnCompletion(hybrid frame)");
-    if (WaitForSingleObject(mCompletedEvent,10000) != WAIT_OBJECT_0)
-        throw std::runtime_error("Hybrid frame completion timed out after 10 seconds.");
+    if (WaitForSingleObject(mCompletedEvent,timeoutMs ? timeoutMs : mFrameWaitMs) != WAIT_OBJECT_0)
+        throw std::runtime_error("Hybrid frame completion exceeded the wait limit.");
     ComPtr<ID3D12Device> device;
     CheckHR(mQueue->GetDevice(IID_PPV_ARGS(&device)),"GetDevice(hybrid queue)");
     CheckHR(device->GetDeviceRemovedReason(),"GetDeviceRemovedReason(hybrid frame)");

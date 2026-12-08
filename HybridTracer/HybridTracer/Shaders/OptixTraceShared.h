@@ -75,6 +75,36 @@ struct LightSubpath
     unsigned int SurfaceCount, ScatterCount;
 };
 
+#ifdef BDPT_COMPACT_PATHS
+// Full-frame paths need transport state only. Diagnostic records retain the host ABI.
+struct BdptVertex
+{
+    HybridBSDF::Vector3 Position, GeometricNormal, ShadingNormal, DirectionToPrevious;
+    HybridBSDF::Vector3 Throughput, SampleDirection, SampleWeight;
+    float SamplePdf;
+    unsigned int MaterialIndex;
+    unsigned int FrontFace : 1;
+    HybridBSDF::SampleMeasure Measure : 2;
+    HybridBSDF::ScatterEvent Event : 1;
+};
+struct BdptCameraPath
+{
+    BdptVertex Vertices[MaxIndirectBounces + 1];
+    unsigned int VertexCount, MaxBounces;
+};
+struct BdptLightPath
+{
+    LightSubpathEmitter Emitter;
+    BdptVertex Surfaces[LightSubpathMaxScatters + 1];
+    unsigned int SurfaceCount;
+};
+static_assert(sizeof(BdptVertex) < sizeof(SubpathVertex), "Transport vertex must be smaller than its diagnostic record");
+#else
+using BdptVertex = SubpathVertex;
+using BdptCameraPath = CameraSubpath;
+using BdptLightPath = LightSubpath;
+#endif
+
 constexpr unsigned int MaxBdptLightVertices = LightSubpathMaxScatters + 2;
 constexpr unsigned int MaxBdptConnections = (MaxIndirectBounces + 1)*(MaxBdptLightVertices + 1);
 enum class BdptConnectionState : unsigned int { Infeasible, Occluded, Visible };
@@ -118,6 +148,7 @@ struct OptixTraceLaunchParams
     HybridBSDF::Vector3 BdptRasterNormal;
     const unsigned int *PrimitiveKeys;
     const SceneHitData *PrimaryGeometry;
+    unsigned int SampleBase, BatchSamples, TileY, TilePixels;
 };
 static_assert(sizeof(ShadowResult) == 16, "ShadowResult ABI");
 static_assert(sizeof(ShadowSettings) == 24, "ShadowSettings ABI");
@@ -126,4 +157,4 @@ static_assert(sizeof(SubpathVertex) == 116, "SubpathVertex ABI");
 static_assert(sizeof(CameraSubpath) == 1060, "CameraSubpath ABI");
 static_assert(sizeof(LightSubpathEmitter) == 68 && sizeof(LightSubpath) == 424, "LightSubpath ABI");
 static_assert(sizeof(BdptConnection) == 80 && sizeof(BdptConnectionSet) == 3616, "BDPT connection ABI");
-static_assert(sizeof(OptixTraceLaunchParams) == 1296, "OptixTraceLaunchParams ABI");
+static_assert(sizeof(OptixTraceLaunchParams) == 1312, "OptixTraceLaunchParams ABI");

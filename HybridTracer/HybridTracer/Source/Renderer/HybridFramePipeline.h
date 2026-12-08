@@ -21,7 +21,8 @@ public:
     ~HybridFramePipeline();
     void Initialize(ID3D12Device *device, ID3D12CommandQueue *queue, DXGI_FORMAT outputFormat,
         UINT width, UINT height, UINT frameCount, const Scene &scene, bool enableProfiling = false,
-        bool enableAccumulation = true, std::optional<CameraSubpathTarget> cameraSubpath = std::nullopt, bool bdpt = false);
+        bool enableAccumulation = true, std::optional<CameraSubpathTarget> cameraSubpath = std::nullopt, bool bdpt = false,
+        OptixTraceOptions traceOptions = {}, DWORD frameWaitMs = 10000);
     void RecordRaster(ID3D12GraphicsCommandList *list, D3D12_CPU_DESCRIPTOR_HANDLE output,
         UINT frameIndex, const Camera &camera, const Scene &scene);
     // Call AFTER submitting raster commands. Does not perform a CPU image readback/wait.
@@ -31,7 +32,7 @@ public:
     // A second composite of that frame can reuse the raster outputs in their restored state.
     void RecordComposite(ID3D12GraphicsCommandList *list, D3D12_CPU_DESCRIPTOR_HANDLE output,
         HybridView view = HybridView::Lit, float exposure = 1.0f, bool reuseRasterOutputs = false);
-    void WaitForIdle();
+    void WaitForIdle(DWORD timeoutMs = 0);
     // Collect only after an existing GPU completion wait (RecordRaster does this automatically).
     void CollectTimings() { mProfiler.Collect(); }
     std::optional<FrameTiming> TakeCompletedTiming() { return mProfiler.TakeCompleted(); }
@@ -67,6 +68,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> mQueue;
     Microsoft::WRL::ComPtr<ID3D12Fence> mCompleted;
     HANDLE mCompletedEvent = nullptr;
+    DWORD mFrameWaitMs = 10000;
     UINT64 mIdleValue = 0, mFrameValue = 0;
     // Destruction runs bottom-up: DX12 views -> mapped output -> trace -> GAS -> CUDA owner.
     RasterGBufferPass mRaster;

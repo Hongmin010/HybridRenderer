@@ -66,7 +66,7 @@ namespace HybridLightPath
         return emitter;
     }
 
-    __device__ __forceinline__ void Trace(LightSubpath &path, unsigned int pixel, unsigned int sampleIndex,
+    __device__ __forceinline__ void Trace(BdptLightPath &path, unsigned int pixel, unsigned int sampleIndex,
         unsigned int maxSurfaceHits)
     {
         path = {};
@@ -85,7 +85,7 @@ namespace HybridLightPath
             optixTrace(params.Gas,origin,make_float3(direction.X,direction.Y,direction.Z),settings.TMin,settings.TMax,
                 0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
             if (!blocker) break;
-            const auto hit = params.QueryHits[pixel];
+            const auto hit = params.QueryHits[HybridTrace::HitIndex(pixel)];
             if (!hit.Valid) break;
             auto &vertex = path.Surfaces[path.SurfaceCount++];
             HybridIndirect::RecordHit(vertex,hit,direction,throughput);
@@ -107,10 +107,14 @@ namespace HybridLightPath
             const float denominator = Dot(wo,ng)*Dot(sample.Direction,ns);
             if (denominator == 0) break;
             const float correction = fabsf(Dot(wo,ns)*Dot(sample.Direction,ng)/denominator);
+#ifndef BDPT_COMPACT_PATHS
             HybridIndirect::RecordReverse(vertex,bsdf,ns,wo,sample);
+#endif
             throughput = Scale({throughput.X*sample.Weight.X,throughput.Y*sample.Weight.Y,
                 throughput.Z*sample.Weight.Z},correction);
+#ifndef BDPT_COMPACT_PATHS
             ++path.ScatterCount;
+#endif
             origin = Offset(vertex.Position,sideNormal,settings.NormalOffset);
             direction = sample.Direction;
         }

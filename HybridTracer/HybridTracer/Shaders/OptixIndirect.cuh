@@ -218,13 +218,13 @@ namespace HybridIndirect
                 params.Indirect.CameraY-position.Y,params.Indirect.CameraZ-position.Z});
             // The first raster hit can see the front side of an emissive rectangle.
             const auto emitter = material.EmitterLight;
-            if (emitter && emitter <= params.AdditionalLightCount && frontFace)
+            if (HybridTrace::SampleBegin() == 0 && emitter && emitter <= params.AdditionalLightCount && frontFace)
             {
                 const auto &radiance = params.AdditionalLights[emitter-1].Emission;
                 direct = unshadowed = {radiance[0],radiance[1],radiance[2],1};
             }
             const auto &irradiance = params.Indirect;
-            if (HasDirectionalIrradiance())
+            if (HybridTrace::SampleBegin() == 0 && HasDirectionalIrradiance())
             {
                 const auto &settings = params.Settings;
                 const Vector3 wi = {settings.LightX,settings.LightY,settings.LightZ};
@@ -241,7 +241,7 @@ namespace HybridIndirect
                 const auto samples = rectangle && !HasSingleDirection(material.Bsdf) ?
                     params.Indirect.SamplesPerPixel : 1u;
                 const float scale = 1.0f/samples;
-                for (unsigned int sample = 0; sample < samples; ++sample)
+                for (unsigned int sample = HybridTrace::SampleBegin(); sample < HybridTrace::SampleEnd(samples); ++sample)
                 {
                     const auto value = SampleLight(pixel,sample,0,light,position,normal,normal,wo,material.Bsdf);
                     AccumulateDirect(direct,unshadowed,value,scale);
@@ -251,14 +251,13 @@ namespace HybridIndirect
                 }
             }
         }
-        const auto pixels = params.Width*params.Height;
-        params.IndirectOutput[pixel+UnshadowedDirectPlane*pixels] = unshadowed;
+        params.IndirectOutput[HybridTrace::LightingIndex(pixel,UnshadowedDirectPlane)] = unshadowed;
         if (params.AdditionalLightCount)
-            params.IndirectOutput[pixel+ShadowedDirectPlane*pixels] = direct;
+            params.IndirectOutput[HybridTrace::LightingIndex(pixel,ShadowedDirectPlane)] = direct;
     }
 
 #if defined(RECORD_CAMERA_SUBPATH) || defined(RENDER_BDPT_FRAME)
-    __device__ __forceinline__ void RecordScatter(SubpathVertex &vertex, const SampleResult &sample)
+    __device__ __forceinline__ void RecordScatter(BdptVertex &vertex, const SampleResult &sample)
     {
         if (sample.Measure == HybridBSDF::SampleMeasure::Invalid) return;
         vertex.SampleDirection = sample.Direction;
@@ -268,7 +267,8 @@ namespace HybridIndirect
         vertex.Event = sample.Event;
     }
 
-    __device__ __forceinline__ void RecordReverse(SubpathVertex &vertex, const HybridBSDF::Parameters &bsdf,
+#ifndef BDPT_COMPACT_PATHS
+    __device__ __forceinline__ void RecordReverse(BdptVertex &vertex, const HybridBSDF::Parameters &bsdf,
         Vector3 ns, Vector3 wo, const SampleResult &sample)
     {
         using namespace HybridBSDF;
@@ -276,8 +276,9 @@ namespace HybridIndirect
         vertex.ReversePdf = sample.Measure == SampleMeasure::Discrete ? sample.Pdf : Pdf(bsdf,ns,wo,sample.Direction);
         vertex.ReverseMeasure = sample.Measure;
     }
+#endif
 
-    __device__ __forceinline__ void RecordHit(SubpathVertex &vertex, const SurfaceHit &hit,
+    __device__ __forceinline__ void RecordHit(BdptVertex &vertex, const SurfaceHit &hit,
         Vector3 direction, Vector3 throughput)
     {
         using namespace HybridBSDF;
@@ -289,7 +290,9 @@ namespace HybridIndirect
         vertex.DirectionToPrevious = Scale(direction,-1);
         vertex.Throughput = throughput;
         vertex.MaterialIndex = hit.ObjectIndex;
+#ifndef BDPT_COMPACT_PATHS
         vertex.PrimitiveIndex = hit.PrimitiveIndex;
+#endif
         vertex.FrontFace = hit.FrontFace;
     }
 #endif
@@ -333,7 +336,8 @@ namespace HybridIndirect
                 params.Indirect.CameraY-a.Position.Y,params.Indirect.CameraZ-a.Position.Z});
             const Vector3 light = {settings.LightX,settings.LightY,settings.LightZ};
             const bool sampleDirectional = HasDirectionalIrradiance() || params.IndirectDebug;
-            for (unsigned int sampleIndex = 0; sampleIndex < params.Indirect.SamplesPerPixel; ++sampleIndex)
+            for (unsigned int sampleIndex = HybridTrace::SampleBegin();
+                sampleIndex < HybridTrace::SampleEnd(params.Indirect.SamplesPerPixel); ++sampleIndex)
             {
 #ifdef RECORD_CAMERA_SUBPATH
                 const bool recordSample = path && sampleIndex == path->SampleIndex;
@@ -370,7 +374,7 @@ namespace HybridIndirect
                     unsigned int blocker = 0, distance = 0;
                     optixTrace(params.Gas,origin,make_float3(d.X,d.Y,d.Z),settings.TMin,settings.TMax,
                         0.0f,OptixVisibilityMask(255),OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0,blocker,distance);
-                    const SurfaceHit hit = blocker ? params.QueryHits[i] : SurfaceHit{};
+                    const SurfaceHit hit = blocker ? params.QueryHits[HybridTrace::HitIndex(i)] : SurfaceHit{};
                     if (record) debug.Hit = hit;
 #ifdef RECORD_CAMERA_SUBPATH
                     if (recordSample && hit.Valid) RecordHit(path->Vertices[path->VertexCount++],hit,d,throughput);
@@ -420,10 +424,12 @@ namespace HybridIndirect
                     if (throughput.X == 0 && throughput.Y == 0 && throughput.Z == 0) break;
                 }
             }
+#ifndef TRACE_SAMPLE_LANES
             const float invCount = 1.0f/params.Indirect.SamplesPerPixel;
             result.R *= invCount; result.G *= invCount; result.B *= invCount;
+#endif
         }
-        params.IndirectOutput[i] = result;
+        params.IndirectOutput[HybridTrace::LightingIndex(i,0)] = result;
         if (params.IndirectDebug) params.IndirectDebug[i] = debug;
     }
 }

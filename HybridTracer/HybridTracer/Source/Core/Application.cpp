@@ -36,7 +36,7 @@ Application::~Application()
 }
 
 int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned int maxIndirectBounces,
-    const std::filesystem::path &sceneFile, bool bdpt)
+    const std::filesystem::path &sceneFile, bool bdpt, unsigned int samplesPerFrame, OptixTraceOptions traceOptions)
 {
     const auto path = sceneFile.empty() ? DefaultSceneFile() : sceneFile;
     const auto description = ReadSceneFile(path);
@@ -84,10 +84,11 @@ int Application::Run(bool smokeTest, bool profile, bool accumulation, unsigned i
         UpdateCamera();
     }
 #ifdef HYBRIDTRACER_HAS_HYBRID_RENDERER
-    const UINT samplesPerFrame = bdpt ? 1u : 4u;
+    const DWORD frameWaitMs = samplesPerFrame >= 4 ? INFINITE : 10000;
+    if (!samplesPerFrame) samplesPerFrame = bdpt ? 1u : 4u;
     mHybrid = std::make_unique<HybridFramePipeline>();
     mHybrid->Initialize(mDX12.GetDevice(),mDX12.GetCommandQueue(),mDX12.GetBackBufferFormat(),
-        width,height,FrameCount,mScene,profile,accumulation,std::nullopt,bdpt);
+        width,height,FrameCount,mScene,profile,accumulation,std::nullopt,bdpt,traceOptions,frameWaitMs);
     std::optional<FrameTiming> latestTiming;
     std::unique_ptr<FrameTimingLog> timingLog;
     if (profile) timingLog=std::make_unique<FrameTimingLog>(L"HybridTracerTimings.csv");
